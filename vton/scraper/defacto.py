@@ -50,6 +50,24 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 )
 MAX_IMAGE_HEIGHT = 1800
+SKIP_FILE = "_atlananlar.txt"   # kategorisi çözülemeyen / çocuk ürünleri: tekrar açılmaz
+KID_DEMOGRAPHICS = ("cocuk", "bebek")
+KID_URL_WORDS = {"cocuk", "bebek", "kiz", "genc"}
+
+# Uzun tarama hızı (sayfa başına): en az 3 sn + 0–3 sn rastgele; görsel indirmeyle birlikte ürün başına
+# ~7–9 sn (≈7 sayfa/dk, insan gezinme hızı). Her REST_EVERY üründe REST_S sn mola. Engellenirse durur.
+DEFAULT_DELAY_S = 3.0
+DEFAULT_JITTER_S = 3.0
+REST_EVERY = 40
+REST_S = (60.0, 120.0)
+
+# Tüm katalog modu (--all): giyim kategorileri (site eski adları yönlendirir, ör. kadin-tisort → kadin-t-shirt)
+ALL_CATEGORIES = (
+    "kadin-t-shirt", "kadin-gomlek", "kadin-bluz", "kadin-sweatshirt", "kadin-kazak", "kadin-ceket",
+    "kadin-elbise", "kadin-tulum", "kadin-jean", "kadin-pantolon", "kadin-etek", "kadin-sort", "kadin-esofman-alti",
+    "erkek-t-shirt", "erkek-gomlek", "erkek-sweatshirt", "erkek-kazak", "erkek-ceket",
+    "erkek-jean", "erkek-pantolon", "erkek-sort", "erkek-esofman-alti",
+)
 
 # Uygulamadaki (app.py) seçenek metinleri — benchmark ve motor bu metinlerle çağrılır
 GARMENT_TYPE_BY_ROUTE = {
@@ -64,6 +82,28 @@ FIT_TYPE_APP = {
     "Slim": "Slim Fit / Dar Kalıp",
     "Bodycon": "Skinny / Bodycon (Saran)",
 }
+
+
+def valid_height_cm(value) -> Optional[float]:
+    """Manken boyu (m veya cm) → cm; 140–210 dışı (site veri hatası, ör. '3') None."""
+    try:
+        h = float(value)
+    except (TypeError, ValueError):
+        return None
+    h = h * 100.0 if h < 3.0 else h
+    return round(h, 1) if 140.0 <= h <= 210.0 else None
+
+
+def is_kid_url(url: str) -> bool:
+    """Ürün yolu çocuk/bebek ürünü gösteriyor mu (sayfa açılmadan)."""
+    slug = str(url).split("?")[0].rstrip("/").rsplit("/", 1)[-1].lower()
+    return bool(KID_URL_WORDS & set(slug.split("-")))
+
+
+def product_id_of(url: str) -> Optional[str]:
+    """DeFacto ürün URL'sinin sonundaki ürün numarası (veri seti klasör adı)."""
+    m = re.search(r"-(\d{6,})(?:[/?#]|$)", str(url))
+    return m.group(1) if m else None
 
 
 class DeFactoAccessError(RuntimeError):
@@ -240,7 +280,7 @@ def build_record(vp: dict, info_items: List[str], url: str) -> Dict[str, object]
     if fm:
         h = float(fm["Height"])
         model_gt = {
-            "height_cm": round(h * 100.0 if h < 3.0 else h, 1),
+            "height_cm": valid_height_cm(h) or text_model.get("height_cm"),
             "chest_cm": float(fm.get("Bust") or 0) or None,
             "waist_cm": float(fm.get("Waist") or 0) or None,
             "hip_cm": float(fm.get("Hips") or 0) or None,
@@ -307,8 +347,11 @@ def build_record(vp: dict, info_items: List[str], url: str) -> Dict[str, object]
     }
 
 
-def select_views(results: List[Tuple[int, ViewResult]]) -> Dict[str, int]:
-    """Sınıflandırılmış görseller → dosya adı başına en iyi görselin indeksi (Trendyol hattı adlandırması)."""
+def select_views(results: List[Tuple[int, ViewResult]],
+                 flat_quality: Optional[Dict[int, float]] = None) -> Dict[str, int]:
+    """Sınıflandırılmış görseller → dosya adı başına en iyi görselin indeksi (Trendyol hattı adlandırması).
+    `flat_quality` (indeks → 0–1, `photo_measure.flatlay_quality`) verilirse düz zemin görselleri en düzgün
+    serilmişten başlayarak seçilir; katlanmış/yamuk olan (MIN_QUALITY altı) ölçü ve ayıklama için seçilmez."""
     best: Dict[str, Tuple[float, int]] = {}
     flats: List[int] = []
     for idx, vr in results:
@@ -323,9 +366,22 @@ def select_views(results: List[Tuple[int, ViewResult]]) -> Dict[str, int]:
         if vr.view == "front" and vr.full_body and ("olcu_ref" not in best or vr.score > best["olcu_ref"][0]):
             best["olcu_ref"] = (vr.score, idx)
     chosen = {k: v[1] for k, v in best.items()}
+    if flat_quality:
+        from ..photo_measure import MIN_QUALITY
+
+        flats = sorted((i for i in flats if flat_quality.get(i, 1.0) >= MIN_QUALITY),
+                       key=lambda i: -flat_quality.get(i, 1.0))
     for name, idx in zip(("duz_on", "duz_arka"), flats):
         chosen[name] = idx
     return chosen
+
+
+def flat_quality_of(imgs: List[Optional[np.ndarray]], results: List[Tuple[int, ViewResult]]) -> Dict[int, float]:
+    """Düz zemin görsellerinin serilme kalitesi (simetri, eğiklik, doluluk)."""
+    from ..photo_measure import flatlay_mask, flatlay_quality
+
+    return {i: flatlay_quality(flatlay_mask(imgs[i]))["quality"]
+            for i, vr in results if vr.view == "flat_lay" and imgs[i] is not None}
 
 
 # ---------------------------------------------------------------------------
@@ -334,8 +390,8 @@ def select_views(results: List[Tuple[int, ViewResult]]) -> Dict[str, int]:
 @dataclass
 class DeFactoScraper:
     headless: bool = True
-    min_delay_s: float = 4.0
-    jitter_s: float = 3.0
+    min_delay_s: float = DEFAULT_DELAY_S
+    jitter_s: float = DEFAULT_JITTER_S
     out_root: Path = DEFACTO_DATASET_DIR
     _driver: object = field(default=None, init=False, repr=False)
     _http: requests.Session = field(default_factory=requests.Session, init=False, repr=False)
@@ -396,20 +452,38 @@ class DeFactoScraper:
                 time.sleep(self.min_delay_s * 4)
         raise DeFactoAccessError(f"Sayfa yüklenemedi veya erişim engellendi: {url}")
 
-    def collect_product_urls(self, category_slug: str, limit: int = 20, max_pages: int = 5) -> List[str]:
-        """Kategori listesinden ürün URL'leri (ör. 'kadin-tisort'). Sayfalama `?page=N`."""
-        urls: List[str] = []
-        for page in range(1, max_pages + 1):
-            suffix = f"?page={page}" if page > 1 else ""
-            self._open(f"{BASE_URL}/{category_slug.strip('/')}{suffix}", "document.querySelector('a[href]')")
+    def collect_product_urls(self, category_slug: str, limit: Optional[int] = 20, skip_ids: Iterable[str] = (),
+                             max_idle_scrolls: int = 3) -> List[str]:
+        """Kategori listesinden ürün URL'leri (ör. 'kadin-t-shirt'). Liste sonsuz kaydırmalıdır: sayfa her
+        kaydırmada 24 ürün daha yükler. Yeni ürün gelmeyene (`max_idle_scrolls` deneme) ya da `limit`
+        (None = tümü) dolana kadar kaydırır. `skip_ids` (veri setinde olanlar) sonuca eklenmez."""
+        skip = {str(i) for i in skip_ids}
+        self._open(f"{BASE_URL}/{category_slug.strip('/')}", "document.querySelector('a[href]')")
+        seen: Dict[str, None] = {}
+        idle = 0
+        while idle < max_idle_scrolls:
             found = re.findall(r'href="(/[a-z0-9\-]+-\d{6,})"', self.driver.page_source)
-            new = [BASE_URL + u for u in dict.fromkeys(found) if BASE_URL + u not in urls]
-            if not new:
+            before = len(seen)
+            for u in found:
+                seen.setdefault(BASE_URL + u, None)
+            fresh = [u for u in seen if product_id_of(u) not in skip and not is_kid_url(u)]
+            if limit is not None and len(fresh) >= limit:
                 break
-            urls.extend(new)
-            if len(urls) >= limit:
-                break
-        return urls[:limit]
+            idle = idle + 1 if len(seen) == before else 0
+            self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
+            time.sleep(1.8 + random.uniform(0.0, 1.2))  # insan hızında kaydırma
+        fresh = [u for u in seen if product_id_of(u) not in skip and not is_kid_url(u)]
+        print(f"[DeFacto] {category_slug}: listede {len(seen)} ürün, {len(seen) - len(fresh)} zaten veri setinde")
+        return fresh if limit is None else fresh[:limit]
+
+    def known_ids(self) -> set:
+        """Veri setindeki (ve kategorisi çözülemediği için kalıcı olarak atlanan) ürün numaraları."""
+        root = Path(self.out_root)
+        ids = {p.parent.name for p in root.glob("*/ground_truth.json")}
+        skip_file = root / SKIP_FILE
+        if skip_file.exists():
+            ids |= {ln.strip() for ln in skip_file.read_text(encoding="utf-8").splitlines() if ln.strip()}
+        return ids
 
     def fetch_product(self, url: str) -> Dict[str, object]:
         self._open(url, "window.VIEWED_PRODUCT")
@@ -450,10 +524,23 @@ class DeFactoScraper:
 
     # --- veri seti ---
     def save_product(self, url: str, overwrite: bool = False) -> Optional[Path]:
-        """Ürünü kazır, görselleri sınıflandırır ve `<out_root>/<urun_index>/` altına yazar."""
+        """Ürünü kazır, görselleri sınıflandırır ve `<out_root>/<urun_index>/` altına yazar.
+        Ürün zaten veri setindeyse sayfa HİÇ açılmaz (numara URL'nin sonundadır)."""
+        pid = product_id_of(url)
+        if pid and not overwrite and (Path(self.out_root) / pid / "ground_truth.json").exists():
+            print(f"[DeFacto] Zaten var, atlandı: {pid}")
+            return Path(self.out_root) / pid
+        if is_kid_url(url):
+            print(f"[DeFacto] Çocuk ürünü, atlandı: {url}")
+            return None
         rec = self.fetch_product(url)
-        if rec["category"] is None:
-            print(f"[DeFacto] Kategori çözülemedi, atlandı: {url}")
+        kid = rec.get("demografi") in KID_DEMOGRAPHICS
+        if rec["category"] is None or kid:
+            print(f"[DeFacto] {'Çocuk ürünü' if kid else 'Kategori çözülemedi'}, atlandı: {url}")
+            if pid:
+                Path(self.out_root).mkdir(parents=True, exist_ok=True)
+                with open(Path(self.out_root) / SKIP_FILE, "a", encoding="utf-8") as f:
+                    f.write(pid + "\n")
             return None
         out_dir = Path(self.out_root) / str(rec["product_id"])
         if (out_dir / "ground_truth.json").exists() and not overwrite:
@@ -475,7 +562,10 @@ class DeFactoScraper:
             routing.append(entry)
             time.sleep(0.3 + random.uniform(0.0, 0.4))
 
-        chosen = select_views(classified)
+        fq = flat_quality_of(imgs, classified)
+        for i, q in fq.items():
+            routing[i]["flat_quality"] = q
+        chosen = select_views(classified, fq)
         images: Dict[str, str] = {}
         for name, idx in chosen.items():
             cv2.imwrite(str(out_dir / f"{name}.jpg"), imgs[idx], [cv2.IMWRITE_JPEG_QUALITY, 94])
@@ -492,7 +582,16 @@ class DeFactoScraper:
 
     def build_dataset(self, urls: Iterable[str], overwrite: bool = False) -> List[Path]:
         saved: List[Path] = []
+        opened = 0
         for url in urls:
+            if opened and opened % REST_EVERY == 0:
+                rest = random.uniform(*REST_S)
+                print(f"[DeFacto] {opened} ürün açıldı — {rest:.0f} sn mola")
+                time.sleep(rest)
+            pid = product_id_of(url)
+            if not is_kid_url(url) and not (pid and not overwrite and
+                                            (Path(self.out_root) / pid / "ground_truth.json").exists()):
+                opened += 1
             try:
                 p = self.save_product(url, overwrite=overwrite)
                 if p is not None:
@@ -527,7 +626,7 @@ def defacto_otonom_boru_hatti(url: str) -> Optional[Dict[str, object]]:
     if not classified:
         return None
 
-    chosen = select_views(classified)
+    chosen = select_views(classified, flat_quality_of(imgs, classified))
     plan = {
         "ref_image_path": ("olcu_ref.jpg", chosen.get("olcu_ref", chosen.get("on"))),
         "on_image_path": ("on.jpg", chosen.get("duz_on", chosen.get("on"))),
@@ -565,25 +664,34 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description="DeFacto ürün + manken ölçüsü veri seti kazıyıcı")
     ap.add_argument("--url", action="append", default=[], help="Ürün URL'si (birden çok verilebilir)")
-    ap.add_argument("--category", action="append", default=[], help="Kategori yolu, ör. kadin-tisort")
-    ap.add_argument("--limit", type=int, default=20, help="Kategori başına en fazla ürün")
+    ap.add_argument("--category", action="append", default=[], help="Kategori yolu, ör. kadin-t-shirt")
+    ap.add_argument("--all", action="store_true", help="Tüm giyim kataloğu (ALL_CATEGORIES)")
+    ap.add_argument("--limit", type=int, default=None, help="Kategori başına en fazla YENİ ürün (varsayılan: tümü)")
     ap.add_argument("--out", type=Path, default=DEFACTO_DATASET_DIR)
-    ap.add_argument("--delay", type=float, default=4.0, help="Sayfa istekleri arası en az bekleme (sn)")
+    ap.add_argument("--delay", type=float, default=DEFAULT_DELAY_S,
+                    help="Sayfa istekleri arası en az bekleme (sn; üstüne 0–3 sn rastgele eklenir)")
     ap.add_argument("--visible", action="store_true", help="Görünür Chrome penceresi kullan")
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args(argv)
-    if not args.url and not args.category:
-        ap.error("--url veya --category gerekli")
+    categories = list(ALL_CATEGORIES) if args.all else list(args.category)
+    if not args.url and not categories:
+        ap.error("--url, --category veya --all gerekli")
 
+    total = 0
     with DeFactoScraper(headless=not args.visible, min_delay_s=args.delay, out_root=args.out) as s:
-        urls = list(args.url)
-        for cat in args.category:
+        if args.url:
+            total += len(s.build_dataset(dict.fromkeys(args.url), overwrite=args.overwrite))
+        for cat in categories:  # kategori kategori: uzun taramada ilerleme kaybolmaz
             try:
-                urls += s.collect_product_urls(cat, limit=args.limit)
+                urls = s.collect_product_urls(cat, limit=args.limit,
+                                              skip_ids=() if args.overwrite else s.known_ids())
             except DeFactoAccessError as e:
                 print(f"[DeFacto] Kategori okunamadı: {e}")
-        saved = s.build_dataset(dict.fromkeys(urls), overwrite=args.overwrite)
-    print(f"[DeFacto] {len(saved)} ürün kaydedildi → {args.out}")
+                continue
+            saved = s.build_dataset(urls, overwrite=args.overwrite)
+            total += len(saved)
+            print(f"[DeFacto] {cat}: {len(saved)} yeni ürün | veri seti: {len(s.known_ids())}")
+    print(f"[DeFacto] Toplam {total} ürün kaydedildi → {args.out}")
     return 0
 
 

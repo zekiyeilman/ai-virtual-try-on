@@ -133,3 +133,29 @@ DeFacto'nun farkı ürün başına beden-ölçü tablosu olduğundan karşılaş
 ürünleri eğitimde yok): ±%5 **%47.8**, ort. % doğruluk **%92.0**, MAE 4.62 cm. En büyük kazanç elbise göğüs/bel ve
 üst giyim boyunda. Örneklem küçük; ~200 ürünle tekrar edilmeli. Model henüz motora (`CategoryRouter`) bağlanmadı.
 Arayüz: `app.py` → *📊 Doğruluk & Öğrenme (DeFacto)* sekmesi (`vton/ui_benchmark.py`).
+
+### 8.2 Çapa + Kademe (2026-11-19, n=350 ürün, 4378 ölçüm, ürün bazlı 5 katlı CV)
+
+**Gözlem:** beden aralıkları (grading) ürünler arasında neredeyse sabit (üst göğüs düz eni +2,35 cm/beden σ≈0,3;
+boy +1,0 σ≈0,1). Tek bedenin gerçek ölçüsü bilinirse kalan bedenler %95 ±%5 isabet (MAE 0,65 cm). Asıl bilinmeyen
+ürünün **çapası** (mankenin giydiği bedendeki ölçü). `vton/anchor_grade.py`: ölçü = çapa + kademe × beden farkı;
+çapa HistGradientBoosting (manken ölçüleri, kalıp, fizik tahmini, manken fotoğrafı görünür en/taşma, düz zemin
+en/boy oranları). Hedef: ±%5 isabet ≥ %80 (±%5 ≈ komşu beden farkı).
+
+| Yöntem | ±%5 isabet | Ort. hata |
+|---|---|---|
+| Fizik (eski) | %28,8 | 6,78 cm |
+| ML kalıntı düzeltme | %40,4 | 4,99 cm |
+| Çapa + Kademe (fotoğrafsız) | %52,9 | 4,22 cm |
+| **Çapa + Kademe (fotoğraflı)** | **%53,6** | **3,92 cm** |
+
+- Manken fotoğrafı görünür eni zayıf sinyal (r≈0,2; poz/döküm/kol); düz zemin en/boy oranı daha güçlü (r≈0,3–0,55).
+- Zayıf: elbise basen (%27), üst boy (%44). Hedefe giden yol: daha çok veri (`python -m vton.scraper.defacto --all`),
+  daha iyi düz zemin ölçümü (yaka/kol çıkarılmış gövde eni), ölçek için düz zemin + boy tahmini birleşimi.
+- Tavan: çapa kusursuz → %95.
+
+**Aynı oturumdaki diğer değişiklikler:** cebe sokulan elin kemerde açtığı delik (`segmentation.fill_occluded_garment`,
+şerit bazlı dışbükey zarf + yalnız kumaştan dolgu + Poisson doku); bol bel görselleştirmesi (`fit_effects`, kemerin
+oturduğu hiza üründen: rise=(kemer−manken beli)/(manken kalçası−beli)); ısı haritası kesit paneli + "kemersiz düşer"
+rozeti; ürüne özgü beden önerisi (tasarlanan bolluğa eşleme, `VTONEngine.recommend_for_product`); scraper sonsuz
+kaydırma + veri setindekileri atlama + `--all` + düz zemin kalite seçimi; manken boyu doğrulama (site "3" yazıyor).

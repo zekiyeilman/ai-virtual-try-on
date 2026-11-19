@@ -8,7 +8,9 @@ import json
 import numpy as np
 from vton import VTONEngine, SegFormerNode, vton_otonom_boru_hatti
 from vton.paths import goruntu, PROJECT_ROOT
+from vton.category_router import CategoryRouter
 from vton.ui_benchmark import CSS as BENCHMARK_CSS, build_benchmark_tab
+from vton.ui_fit_summary import fit_summary_html
 
 USER_PROFILES_JSON = str(PROJECT_ROOT / "user_profiles.json")
 
@@ -408,6 +410,7 @@ def islem_baslat(
     vton_results = []
     heatmap_results = []
     mesajlar = []
+    summary_rows, waist_verdict, recommended = None, None, None
 
     custom_g_path = None
     is_custom_upload = False
@@ -484,8 +487,14 @@ def islem_baslat(
                 gender=gender or "Kadın",
                 product_record=product_record,
                 use_ml_correction=bool(use_ml_correction),
+                scraped_garment=not is_custom_upload,
             )
             mesajlar.append(f"[{label} Duruş]:\n" + mesaj)
+            if summary_rows is None:
+                summary_rows = engine.fit_summary(desired_size, user_measurements, garment_type, fabric_stretch)
+                waist_verdict = getattr(engine, "last_waist_verdict", None)
+                rec = getattr(engine, "last_recommendation", None)
+                recommended = rec[0] if rec else None
 
             heatmap_name = out_name.replace(".jpg", "_heatmap.jpg")
 
@@ -508,9 +517,12 @@ def islem_baslat(
     progress(1.0, desc="İşlem tamamlandı!")
 
     if not vton_results:
-        return None, None, "İşlenecek geçerli bir fotoğraf eşleşmesi bulunamadı. Hem kullanıcı hem kıyafetin aynı yönleri olmalı."
+        msg = "İşlenecek geçerli bir fotoğraf eşleşmesi bulunamadı. Hem kullanıcı hem kıyafetin aynı yönleri olmalı."
+        return None, None, f"<div class='fit-sum'>{msg}</div>", "\n\n".join(mesajlar) or msg
 
-    return vton_results, heatmap_results, "\n\n".join(mesajlar)
+    summary = fit_summary_html(summary_rows or [], waist_verdict, CategoryRouter.normalize_size_label(desired_size),
+                               (product_record or {}).get("product_name"), recommended)
+    return vton_results, heatmap_results, summary, "\n\n".join(mesajlar)
 
 
 def _varsayilan_sonuclari_getir():
@@ -656,10 +668,10 @@ with gr.Blocks(title="VTON 360° Beden, Kalıp & Kumaş Duyarlı Sanal Kabin") a
                         columns=3,
                         height=340,
                     )
-                    out_text = gr.Textbox(
-                        label="Detaylı Antropometrik & Kalıp Analiz Raporu (Doğrulama & Telemetri Çıktısı)",
-                        lines=22,
-                    )
+                    gr.Markdown("#### 📏 Ölçü özeti: ürünün gerçek ölçüsü vs bizim ölçümümüz")
+                    out_summary = gr.HTML("<div class='fit-sum'>Analizden sonra burada görünecek.</div>")
+                    with gr.Accordion("Teknik rapor (geliştirici)", open=False):
+                        out_text = gr.Textbox(show_label=False, lines=18)
 
         with gr.Tab("📊 Doğruluk & Öğrenme (DeFacto)"):
             build_benchmark_tab(demo)
@@ -722,7 +734,7 @@ with gr.Blocks(title="VTON 360° Beden, Kalıp & Kumaş Duyarlı Sanal Kabin") a
             product_state,
             use_ml_in,
         ],
-        outputs=[out_img, out_heatmap, out_text],
+        outputs=[out_img, out_heatmap, out_summary, out_text],
     )
 
 if __name__ == "__main__":

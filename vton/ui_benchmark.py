@@ -1,4 +1,4 @@
-"""Gradio sekmesi: DeFacto doğrulama veri seti, doğruluk oranları ve ML düzeltme modeli.
+"""Gradio sekmesi: DeFacto doğrulama veri seti, hedefe uzaklık, yöntem karşılaştırması ve ürün arama.
 
 app.py içinde `build_benchmark_tab(demo)` bir `gr.Tab` bağlamında çağrılır. Ağır işler (kazıma, benchmark,
 eğitim) yalnız düğmeye basılınca çalışır; sekme açılışta son kaydedilmiş sonuçları dosyadan gösterir.
@@ -24,16 +24,9 @@ from .paths import PROJECT_ROOT
 from .scraper.defacto import DEFACTO_DATASET_DIR
 
 OUT_DIR = PROJECT_ROOT / "out" / "benchmark"
-MODEL_PATH = PROJECT_ROOT / "out" / "models" / "garment_correction.joblib"
-
-CATEGORY_CHOICES: List[Tuple[str, str]] = [
-    ("Kadın Tişört", "kadin-tisort"), ("Kadın Gömlek", "kadin-gomlek"), ("Kadın Sweatshirt", "kadin-sweatshirt"),
-    ("Kadın Pantolon", "kadin-pantolon"), ("Kadın Jean", "kadin-jean"), ("Kadın Etek", "kadin-etek"),
-    ("Kadın Elbise", "kadin-elbise"), ("Erkek Tişört", "erkek-tisort"), ("Erkek Gömlek", "erkek-gomlek"),
-    ("Erkek Jean", "erkek-jean-pantolon"), ("Erkek Pantolon", "erkek-pantolon"),
-]
 CATEGORY_TR = {"upper_body": "Üst giyim", "lower_body": "Alt giyim", "full_body": "Elbise/Tulum"}
-MEASURE_COLORS = {"chest_width_cm": "#6366f1", "waist_width_cm": "#0ea5e9", "hip_width_cm": "#14b8a6", "length_cm": "#f59e0b"}
+METHOD_COLORS = {"physics": "#94a3b8", "ml": "#f59e0b", "anchor_nophoto": "#818cf8", "anchor_photo": "#4f46e5"}
+METHOD_NAMES = {"physics": "Fizik (eski)", "ml": "ML düzeltme", "anchor_photo": "Çapa + Kademe (yeni)"}
 
 CSS = """
 .acc-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:4px 0 8px}
@@ -52,6 +45,8 @@ CSS = """
 .acc-table td.num{text-align:right;font-variant-numeric:tabular-nums}
 .acc-table td.acc-good,.acc-table td.acc-mid,.acc-table td.acc-bad{font-weight:600}
 .acc-empty{opacity:.7;padding:12px}
+.fit-sum{border:1px solid var(--border-color-primary);border-radius:12px;padding:12px 14px}
+.fit-sum .warn{border-radius:8px;padding:8px 12px;margin:0 0 10px;font-weight:600;color:#fff}
 """
 
 
@@ -83,50 +78,14 @@ def _load_summary() -> Dict[str, object]:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
 
 
-def _load_model():
-    if not MODEL_PATH.exists():
-        return None
-    from .fit_learning import GarmentCorrectionModel
-
-    return GarmentCorrectionModel.load(MODEL_PATH)
-
-
 def _level(value: Optional[float], good: float, mid: float) -> str:
     if value is None:
         return "acc-na"
     return "acc-good" if value >= good else ("acc-mid" if value >= mid else "acc-bad")
 
 
-def _card(title: str, value: Optional[float], sub: str, good: float = 80.0, mid: float = 60.0) -> str:
-    txt = "—" if value is None else f"{value:.1f}%"
-    return (f'<div class="acc-card {_level(value, good, mid)}"><div class="t">{html.escape(title)}</div>'
-            f'<div class="v">{txt}</div><div class="s">{html.escape(sub)}</div></div>')
-
-
-def accuracy_cards(summary: Dict[str, object], model_report: Optional[Dict[str, object]] = None) -> str:
-    ga = summary.get("garment_accuracy") or {}
-    ba = summary.get("body_accuracy") or {}
-    hm = summary.get("heatmap") or {}
-    cards = [
-        _card("Kıyafet ölçüsü · ±%5 isabet", _num(ga.get("hit5_pct")), f"{ga.get('n', 0)} ölçüm (tüm bedenler)", 70, 40),
-        _card("Kıyafet ölçüsü · ort. % doğruluk", _num(ga.get("pct_accuracy")), f"MAE {ga.get('mae_cm', '—')} cm", 95, 88),
-        _card("Manken vücut ölçüsü · ort. % doğruluk", _num(ba.get("pct_accuracy")),
-              f"fotoğraftan · {ba.get('n', 0)} ölçüm" if ba.get("n") else "hesaplanmadı (yavaş mod kapalı)", 95, 88),
-        _card("Isı haritası tutarlılığı", None if not hm.get("n") else 100.0 * float(hm.get("pass_rate") or 0),
-              f"{hm.get('n', 0)} ürün · manken kendi bedeninde kırmızı yok", 95, 80),
-    ]
-    if model_report and model_report.get("ok"):
-        a, b = model_report["after"], model_report["before"]
-        cards.append(_card("ML düzeltme sonrası · ±%5 isabet", _num(a.get("hit5_pct")),
-                           f"görülmemiş ürünlerde · önce %{b['hit5_pct']}", 70, 40))
-        cards.append(_card("ML düzeltme sonrası · ort. % doğruluk", _num(a.get("pct_accuracy")),
-                           f"önce %{b['pct_accuracy']} · MAE {a['mae_cm']} cm", 95, 88))
-    return '<div class="acc-cards">' + "".join(cards) + "</div>"
-
-
 # Sütun adı → (iyi, orta) eşikleri: bu sütunlar renklendirilir
-_COLORED = {"±%5 isabet (%)": (70, 40), "±%5 sonra": (70, 40), "±%5 önce": (70, 40),
-            "Ort. % doğruluk": (95, 88), "% doğruluk önce": (95, 88), "% doğruluk sonra": (95, 88)}
+_COLORED = {"±%5 isabet (%)": (70, 40), "Ort. % doğruluk": (95, 88)}
 
 
 def html_table(df: pd.DataFrame, empty: str = "Veri yok.") -> str:
@@ -159,56 +118,116 @@ def _group_table(rows: Sequence[Dict[str, object]], second: str) -> str:
     return html_table(df, "Henüz sonuç yok — 'Doğruluğu Hesapla'ya basın.")
 
 
-def scatter_figure(rows: Sequence[Dict[str, object]], model=None):
-    """Tahmin vs gerçek: köşegen = mükemmel tahmin, gri bant = ±%5."""
+# ---------------------------------------------------------------------------
+# Hedef paneli ve grafik
+# ---------------------------------------------------------------------------
+def goal_panel(methods: Dict[str, object]) -> str:
+    """'Hedefimiz ne, ne kadar yakınız?' — yöntem başına ilerleme çubuğu + hedef çizgisi."""
+    target = float((methods or {}).get("target_hit5", 80.0))
+    expl = ("<p style='margin:0 0 10px'><b>Hedef:</b> ölçü tablosu olmayan bir üründe (Trendyol, yüklenen görsel) "
+            "seçilen bedenin ölçüsünü <b>gerçeğin ±%5'i içinde</b> tahmin etmek. ±%5 ≈ iki komşu beden arasındaki "
+            "fark: bu bandın içindeki tahmin <b>doğru bedeni</b> gösterir, dışındaki kullanıcıyı komşu bedene "
+            f"yönlendirebilir. Hedef: ölçümlerin <b>%{target:.0f}</b>'i bu bantta. DeFacto gibi ölçü tablosu veren "
+            "ürünlerde tahmine gerek yok — gerçek tablo kullanılır.</p>")
+    if not methods:
+        return expl + "<div class='acc-empty'>Henüz karşılaştırma yok — <b>③ Modelleri Eğit</b>'e basın.</div>"
+    bars = []
+    for m in methods.get("methods", []):
+        v = _num(m.get("hit5_pct")) or 0.0
+        col = METHOD_COLORS.get(m["key"], "#64748b")
+        gap = target - v
+        bars.append(
+            "<div style='margin:8px 0'><div style='display:flex;justify-content:space-between;font-size:13px'>"
+            f"<span><b>{html.escape(m['name'])}</b></span><span>%{v:.1f} isabet · ort. hata {m.get('mae_cm', '—')} cm"
+            f"{'' if gap <= 0 else f' · hedefe {gap:.1f} puan'}</span></div>"
+            "<div style='position:relative;height:16px;background:var(--background-fill-secondary);border-radius:8px'>"
+            f"<div style='width:{min(v, 100):.1f}%;height:100%;background:{col};border-radius:8px'></div>"
+            f"<div style='position:absolute;left:{target:.0f}%;top:-3px;bottom:-3px;border-left:2px dashed #dc2626'></div>"
+            "</div></div>")
+    foot = (f"<div style='font-size:12px;opacity:.75;margin-top:6px'>Kırmızı kesikli çizgi = hedef %{target:.0f}. "
+            f"{methods.get('n_products')} ürün · {methods.get('n_rows')} ölçüm · fotoğraf ölçümü "
+            f"{methods.get('photo_ok_products')} üründe geçerli. Sonuçlar 5 katlı ürün bazlı çapraz doğrulama: "
+            "her ürün, onu hiç görmemiş bir modelle tahmin edildi.</div>")
+    return expl + "".join(bars) + foot
+
+
+_MEASURE_ORDER = [("upper_body", "chest_width_cm"), ("upper_body", "length_cm"), ("lower_body", "waist_width_cm"),
+                  ("lower_body", "hip_width_cm"), ("lower_body", "length_cm"), ("full_body", "chest_width_cm"),
+                  ("full_body", "waist_width_cm"), ("full_body", "hip_width_cm"), ("full_body", "length_cm")]
+
+
+def method_bar_figure(methods: Dict[str, object]):
+    """Ölçü başına ±%5 isabet: üç yöntem yan yana, hedef çizgisi. Uzun çubuk = daha iyi."""
+    import numpy as np
     from matplotlib.figure import Figure
 
-    fig = Figure(figsize=(7.5, 5.2), dpi=100, layout="constrained")
+    fig = Figure(figsize=(8.0, 5.0), dpi=100, layout="constrained")
     ax = fig.add_subplot()
-    if not rows:
-        ax.text(0.5, 0.5, "Henüz veri yok", ha="center", va="center", transform=ax.transAxes)
+    by = (methods or {}).get("by_measure") or {}
+    if not by:
+        ax.text(0.5, 0.5, "Henüz veri yok — ③ Modelleri Eğit", ha="center", va="center", transform=ax.transAxes)
         ax.set_axis_off()
         return fig
-    gt = [float(r["gt_cm"]) for r in rows]
-    lo, hi = min(gt) * 0.9, max(gt) * 1.1
-    xs = [lo, hi]
-    ax.fill_between(xs, [x * 0.95 for x in xs], [x * 1.05 for x in xs], color="#94a3b8", alpha=0.25, label="±%5 bandı")
-    ax.plot(xs, xs, color="#64748b", lw=1, ls="--")
-    for key, color in MEASURE_COLORS.items():
-        sub = [r for r in rows if r["measure"] == key]
-        if sub:
-            ax.scatter([r["gt_cm"] for r in sub], [r["pred_cm"] for r in sub], s=18, color=color, alpha=0.8,
-                       label=f"{MEASURE_TR[key]} · sistem")
-    if model is not None:
-        corr = model.correct(list(rows))
-        ax.scatter(gt, corr, s=22, marker="x", color="#111827", alpha=0.55, label="ML düzeltilmiş")
-    ax.set_xlabel("DeFacto gerçek ölçü (cm)")
-    ax.set_ylabel("Tahmin (cm)")
-    ax.set_xlim(lo, hi)
-    ax.set_ylim(lo, hi)
-    ax.grid(alpha=0.3)
-    ax.legend(fontsize=8, loc="upper left")
+    lookup = {k: {(g["category"], g["measure"]): g for g in v} for k, v in by.items()}
+    keys = [k for k in _MEASURE_ORDER if (lookup.get("physics", {}).get(k, {}).get("n") or 0) >= 20]
+    labels = [f"{CATEGORY_TR[c]} · {MEASURE_TR[m]}" for c, m in keys]
+    y = np.arange(len(keys))
+    h = 0.26
+    for i, mk in enumerate(("physics", "ml", "anchor_photo")):
+        vals = [float(lookup.get(mk, {}).get(k, {}).get("hit5_pct") or 0) for k in keys]
+        bars = ax.barh(y + (i - 1) * h, vals, height=h, color=METHOD_COLORS[mk], label=METHOD_NAMES[mk])
+        if mk == "anchor_photo":
+            for b, v in zip(bars, vals):
+                ax.text(v + 1, b.get_y() + b.get_height() / 2, f"%{v:.0f}", va="center", fontsize=8)
+    target = float(methods.get("target_hit5", 80))
+    ax.axvline(target, color="#dc2626", ls="--", lw=1.5, label=f"Hedef %{target:.0f}")
+    ax.set_yticks(y, labels, fontsize=9)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 100)
+    ax.set_xlabel("Gerçek ölçünün ±%5'i içindeki tahminler (%) — uzun çubuk daha iyi")
+    ax.grid(axis="x", alpha=0.3)
+    ax.legend(fontsize=8, loc="lower right")
     return fig
 
 
-def _product_choices() -> List[Tuple[str, str]]:
-    out = []
-    for pdir, gt in iter_products(DEFACTO_DATASET_DIR):
-        name = (gt.get("product_name") or "")[:60]
-        out.append((f"{pdir.name} · {CATEGORY_TR.get(gt['category'], gt['category'])} · "
-                    f"{gt['garment_gt'].get('fit_type')} · {name}", pdir.name))
-    return out
-
-
+# ---------------------------------------------------------------------------
+# Veri seti, ürün arama
+# ---------------------------------------------------------------------------
 def dataset_overview() -> Tuple[str, str]:
     prods = list(iter_products(DEFACTO_DATASET_DIR))
     if not prods:
-        return "**Veri seti boş.** Aşağıdan kategori seçip *Veri Topla*'ya basın.", ""
+        return "**Veri seti boş.** Kategori seçip *Veri Topla*'ya basın.", ""
     df = pd.DataFrame([{"Kategori": CATEGORY_TR.get(g["category"], g["category"]),
                         "Kalıp": g["garment_gt"].get("fit_type"), "Ürün": 1} for _, g in prods])
     pivot = df.groupby(["Kategori", "Kalıp"], as_index=False)["Ürün"].sum()
     n_sizes = sum(len(g.get("size_table") or {}) for _, g in prods)
     return f"**{len(prods)} ürün**, {n_sizes} beden satırı", html_table(pivot)
+
+
+def _product_index() -> List[Dict[str, str]]:
+    from .scraper.defacto import norm_tr
+
+    out = []
+    for pdir, gt in iter_products(DEFACTO_DATASET_DIR):
+        name = gt.get("product_name") or ""
+        cat = CATEGORY_TR.get(gt["category"], gt["category"])
+        fit = gt["garment_gt"].get("fit_type") or ""
+        out.append({"id": pdir.name, "label": f"{pdir.name} · {cat} · {fit} · {name[:60]}",
+                    "key": norm_tr(f"{pdir.name} {name} {cat} {fit} {gt.get('gender', '')}")})
+    return out
+
+
+def search_products(query: str, limit: int = 30):
+    from .scraper.defacto import norm_tr
+
+    terms = norm_tr(query or "").split()
+    idx = _product_index()
+    hits = [p for p in idx if all(t in p["key"] for t in terms)]
+    if terms:
+        note = f"{len(hits)} ürün bulundu" + (f" (ilk {limit} gösteriliyor)" if len(hits) > limit else "")
+    else:
+        note = f"Veri setinde {len(idx)} ürün — aramak için ad, numara, kategori veya kalıp yazın"
+    return gr.update(choices=[(p["label"], p["id"]) for p in hits[:limit]], value=None), note
 
 
 def _nan_to_none(o):
@@ -223,12 +242,14 @@ def _nan_to_none(o):
 # Olay işleyicileri
 # ---------------------------------------------------------------------------
 def refresh_view():
-    summary, rows, model = _load_summary(), _load_comparisons(), _load_model()
+    from .learning_pipeline import load_methods
+
+    rows = _load_comparisons()
+    methods = load_methods()
     info, pivot = dataset_overview()
     status = "Son kaydedilen sonuçlar gösteriliyor." if rows else "Henüz sonuç yok — *② Doğruluğu Hesapla*'ya basın."
-    return (accuracy_cards(summary, model.report if model else None), status, _group_table(rows, "measure"),
-            _group_table(rows, "fit_type"), scatter_figure(rows, model), gr.update(choices=_product_choices()),
-            info, pivot)
+    return (goal_panel(methods), status, _group_table(rows, "measure"), _group_table(rows, "fit_type"),
+            method_bar_figure(methods), info, pivot)
 
 
 def compute_accuracy(with_body: bool, progress=gr.Progress()):
@@ -242,7 +263,7 @@ def compute_accuracy(with_body: bool, progress=gr.Progress()):
     clean = {k: v for k, v in result.items() if k not in ("rows", "garment_rows")}
     (OUT_DIR / "summary.json").write_text(json.dumps(_nan_to_none(clean), ensure_ascii=False, indent=2), encoding="utf-8")
     out = list(refresh_view())
-    out[1] = ("Hesaplandı. Model eğitilmişse kartlardaki ML sonucu eski veriye aittir; *③ Modeli Eğit* ile yenileyin."
+    out[1] = ("Fizik tahmini yeniden hesaplandı. Yöntem karşılaştırmasını güncellemek için *③ Modelleri Eğit*."
               f"\n\n<details><summary>Ayrıntılı rapor</summary>\n\n```\n{format_console(result)}\n```\n</details>")
     return tuple(out)
 
@@ -253,21 +274,23 @@ def collect_data(categories: List[str], limit: int, delay: float):
     if not categories:
         raise gr.Error("En az bir kategori seçin.")
     log: List[str] = []
+    lim = None if int(limit) <= 0 else int(limit)
 
     def emit(line: str) -> str:
         log.append(line)
         return "\n".join(log[-40:])
 
-    yield emit(f"Tarayıcı başlatılıyor… (istek arası ≥{delay:.0f} sn)")
+    yield emit(f"Tarayıcı başlatılıyor… (istek arası ≥{delay:.0f} sn, kategori başına "
+               f"{'tüm yeni ürünler' if lim is None else f'en fazla {lim} yeni ürün'})")
     saved = 0
     with DeFactoScraper(min_delay_s=float(delay)) as s:
         for slug in categories:
             try:
-                urls = s.collect_product_urls(slug, limit=int(limit))
+                urls = s.collect_product_urls(slug, limit=lim, skip_ids=s.known_ids())
             except DeFactoAccessError as e:
                 yield emit(f"⛔ {slug}: erişim engellendi, durduruldu ({e})")
                 break
-            yield emit(f"📂 {slug}: {len(urls)} ürün bulundu")
+            yield emit(f"📂 {slug}: {len(urls)} yeni ürün (veri setinde olanlar atlandı)")
             for j, url in enumerate(urls, 1):
                 try:
                     p = s.save_product(url)
@@ -278,119 +301,130 @@ def collect_data(categories: List[str], limit: int, delay: float):
                     return
                 except Exception as e:
                     yield emit(f"   ✗ {j}/{len(urls)} atlandı ({type(e).__name__}: {str(e)[:80]})")
-    yield emit(f"Bitti: {saved} ürün kaydedildi/güncel. Şimdi '② Doğruluğu Hesapla'ya basın.")
+    yield emit(f"Bitti: {saved} yeni ürün. Şimdi '② Doğruluğu Hesapla' → '③ Modelleri Eğit'.")
 
 
-def train_model():
-    from .fit_learning import train_correction
+def train_model(progress=gr.Progress()):
+    from .learning_pipeline import train_all
 
-    rows = _load_comparisons()
-    if not rows:
-        raise gr.Error("Önce '② Doğruluğu Hesapla' çalıştırılmalı (eğitim verisi oradan üretilir).")
-    rep = train_correction(rows, MODEL_PATH)
+    rep = train_all(progress=lambda f, m: progress(f, desc=m))
     if not rep.get("ok"):
-        return f"⚠️ {rep['message']}", "", gr.update(), gr.update()
-    b, a = rep["before"], rep["after"]
-    md = (f"**Model:** {rep['model']} · {rep['n_products']} ürün, {rep['n_rows']} ölçüm · "
-          f"{rep['cv_folds']} katlı ürün bazlı çapraz doğrulama (sonuçlar modelin hiç görmediği ürünlerde)\n\n"
-          f"| | ±%5 isabet | Ort. % doğruluk | MAE | Sapma |\n|---|---|---|---|---|\n"
-          f"| Sistem (fizik) | %{b['hit5_pct']} | %{b['pct_accuracy']} | {b['mae_cm']} cm | {b['bias_cm']:+} cm |\n"
-          f"| + ML düzeltme | **%{a['hit5_pct']}** | **%{a['pct_accuracy']}** | **{a['mae_cm']} cm** | {a['bias_cm']:+} cm |\n\n"
-          "Aday modeller (CV MAE): " + ", ".join(f"{k}: {v} cm" for k, v in rep["candidates"].items()))
-    per = pd.DataFrame([{
-        "Kategori": CATEGORY_TR.get(str(x["category"]), x["category"]),
-        "Ölçü": MEASURE_TR.get(str(x["measure"]), x["measure"]),
-        "n": x["n"], "±%5 önce": bb["hit5_pct"], "±%5 sonra": x["hit5_pct"],
-        "% doğruluk önce": bb["pct_accuracy"], "% doğruluk sonra": x["pct_accuracy"],
-    } for bb, x in zip(rep["by_measure_before"], rep["by_measure_after"])])
-    return md, html_table(per), accuracy_cards(_load_summary(), rep), scatter_figure(rows, _load_model())
+        raise gr.Error(rep.get("message", "Eğitim başarısız"))
+    m = rep["methods"]
+    md = "| Yöntem | ±%5 isabet | Ort. % doğruluk | Ort. hata |\n|---|---|---|---|\n" + "".join(
+        f"| {x['name']} | %{x['hit5_pct']} | %{x['pct_accuracy']} | {x['mae_cm']} cm |\n" for x in m["methods"])
+    md += "\nSanal Kabin, ölçü tablosu olmayan ürünlerde **Çapa + Kademe** tahminini kullanır (tablo varsa gerçek tablo)."
+    return md, goal_panel(m), method_bar_figure(m)
 
 
 def product_detail(pid: Optional[str]):
     if not pid:
         return [], "", ""
+    from .learning_pipeline import OOF_CSV
+
     pdir = Path(DEFACTO_DATASET_DIR) / str(pid)
     gt = json.loads((pdir / "ground_truth.json").read_text(encoding="utf-8"))
     labels = {"olcu_ref": "Ölçüm referansı", "on": "Ön", "arka": "Arka", "yan": "Yan",
               "duz_on": "Düz zemin (ön)", "duz_arka": "Düz zemin (arka)"}
     gallery = [(str(pdir / f"{k}.jpg"), v) for k, v in labels.items() if (pdir / f"{k}.jpg").exists()]
     rows = [r for r in _load_comparisons() if str(r.get("product_id")) == str(pid)]
-    model = _load_model()
-    corr = model.correct(rows) if model and rows else [None] * len(rows)
-    df = pd.DataFrame([{
-        "Beden": r["size_raw"], "Sistem bedeni": r["size"], "Ölçü": MEASURE_TR.get(r["measure"], r["measure"]),
-        "DeFacto (cm)": r["gt_cm"], "Sistem (cm)": r["pred_cm"], "Fark (cm)": r["err_cm"],
-        "±%5": "✓" if r["hit5"] else "✗", "ML düzeltilmiş (cm)": c,
-    } for r, c in zip(rows, corr)])
+    oof: Dict[Tuple[str, str], float] = {}
+    if OOF_CSV.exists():
+        o = pd.read_csv(OOF_CSV, dtype={"product_id": str, "size_raw": str})
+        o = o[o["product_id"] == str(pid)]
+        oof = {(str(r.size_raw), r.measure): _num(r.anchor_cm) for r in o.itertuples()}
+
+    def mark(pred, true):
+        return "—" if pred is None or true is None else ("✓" if abs(pred - true) <= 0.05 * true else "✗")
+
+    table_rows = []
+    for r in rows:
+        new = oof.get((str(r["size_raw"]), r["measure"]))
+        table_rows.append({
+            "Beden": r["size_raw"], "Ölçü": MEASURE_TR.get(r["measure"], r["measure"]),
+            "DeFacto gerçek (cm)": r["gt_cm"], "Çapa+Kademe (cm)": new, "±%5 yeni": mark(new, r["gt_cm"]),
+            "Fizik (cm)": r["pred_cm"], "±%5 eski": "✓" if r["hit5"] else "✗",
+        })
     mg, gg = gt["model_gt"], gt["garment_gt"]
     acc = accuracy_summary(rows)
+    new_rows = [{"pred_cm": oof.get((str(r["size_raw"]), r["measure"])), "gt_cm": r["gt_cm"]} for r in rows]
+    acc_new = accuracy_summary(new_rows) if oof else None
     md = (f"### {gt.get('product_name')}\n"
           f"[Ürün sayfası]({gt.get('url')}) · **{CATEGORY_TR.get(gt['category'], gt['category'])}** · "
           f"kalıp **{gg.get('fit_type')}** (sitede: {gg.get('fit_type_raw') or '—'}) · kumaş {gg.get('composition') or '—'}\n\n"
           f"**Manken:** {mg.get('height_cm')} cm · göğüs/bel/kalça {mg.get('chest_cm')}/{mg.get('waist_cm')}/{mg.get('hip_cm')} · "
           f"giydiği beden **{mg.get('worn_size_raw') or 'belirtilmemiş'}**\n\n"
-          f"**Bu ürün:** ±%5 isabet %{acc['hit5_pct']} · ort. % doğruluk %{acc['pct_accuracy']} · MAE {acc['mae_cm']} cm")
-    if model is not None:
-        md += ("\n\n<small>ML sütunu: bu ürün eğitim verisinde olduğu için iyimserdir. Modelin gerçek başarısı, "
-               "kartlardaki çapraz doğrulama (görülmemiş ürün) değeridir.</small>")
-    return gallery, html_table(df, "Bu ürün için karşılaştırma yok (ürün ölçü tablosu boş)."), md
+          f"**Fizik:** ±%5 isabet %{acc['hit5_pct']} · ort. hata {acc['mae_cm']} cm"
+          + (f"  ·  **Çapa+Kademe:** ±%5 isabet %{acc_new['hit5_pct']} · ort. hata {acc_new['mae_cm']} cm" if acc_new else ""))
+    md += ("\n\n<small>Çapa+Kademe sütunu dürüst tahmindir: model bu ürünü eğitimde HİÇ görmeden (çapraz doğrulama) "
+           "yalnız fotoğraf, manken ölçüleri ve kalıptan tahmin etti.</small>")
+    pm = pdir / "photo_measure.json"
+    if pm.exists():
+        best = json.loads(pm.read_text(encoding="utf-8")).get("best") or {}
+        md += ("\n\n**Fotoğraf ölçümü:** " + (
+            f"kalite {best.get('quality')} · görüntü {best.get('image')} · ölçek {best.get('scale_source')}"
+            if best else "ölçüme uygun fotoğraf yok (yamuk / kapalı poz) → fotoğrafsız tahmin"))
+    return gallery, html_table(pd.DataFrame(table_rows), "Bu ürün için karşılaştırma yok (ürün ölçü tablosu boş)."), md
 
 
 # ---------------------------------------------------------------------------
 # Sekme düzeni
 # ---------------------------------------------------------------------------
 def build_benchmark_tab(demo: gr.Blocks) -> None:
-    gr.Markdown(
-        "Sistemin kıyafet ölçü tahminleri, **DeFacto'nun her ürün için verdiği gerçek beden ölçüleriyle** karşılaştırılır. "
-        "Doğruluk düşükse aynı veriyle **makine öğrenmesi düzeltme modeli** eğitilir.  \n"
-        "**Akış:** ① Veri Topla → ② Doğruluğu Hesapla → ③ Modeli Eğit → ④ Ürünleri tek tek incele"
-    )
-    cards = gr.HTML()
-    status = gr.Markdown()
+    from .scraper.defacto import ALL_CATEGORIES
 
+    gr.Markdown(
+        "Kıyafet ölçü tahminlerimiz, **DeFacto'nun her ürün için verdiği gerçek beden ölçüleriyle** karşılaştırılır.  \n"
+        "**Akış:** ① Veri Topla → ② Doğruluğu Hesapla → ③ Modelleri Eğit → ④ Ürün Ara"
+    )
+    goal = gr.HTML()
+    status = gr.Markdown()
     with gr.Row(equal_height=False):
         with gr.Column(scale=3):
             with gr.Row():
                 with_body = gr.Checkbox(value=False, scale=2,
-                                        label="Manken fotoğrafından vücut ölçüsünü de hesapla (yavaş, ürün başına ~5 sn)")
-                calc_btn = gr.Button("② Doğruluğu Hesapla", variant="primary", scale=1)
-            # İç gr.Tabs kullanılmaz: ana sekme içinde iç içe sekme Gradio 6'da tarayıcıyı kilitliyor.
-            gr.Markdown("#### Ölçüye göre doğruluk")
-            by_measure = gr.HTML()
-            with gr.Accordion("Kalıba göre doğruluk", open=False):
+                                        label="Manken fotoğrafından vücut ölçüsünü de hesapla (yavaş)")
+                calc_btn = gr.Button("② Doğruluğu Hesapla", variant="secondary", scale=1)
+                train_btn = gr.Button("③ Modelleri Eğit", variant="primary", scale=1)
+            gr.Markdown("#### Ölçü başına isabet: eski fizik → ML → Çapa + Kademe")
+            chart = gr.Plot(show_label=False)
+            train_md = gr.Markdown()
+            with gr.Accordion("Ayrıntılı tablolar (fizik tahmini)", open=False):
+                by_measure = gr.HTML()
                 by_fit = gr.HTML()
-            with gr.Accordion("Tahmin vs gerçek grafiği", open=True):
-                scatter = gr.Plot(show_label=False)
         with gr.Column(scale=2):
             with gr.Accordion("① Veri Topla (DeFacto)", open=False):
                 ds_info = gr.Markdown()
                 ds_table = gr.HTML()
-                cats = gr.CheckboxGroup(CATEGORY_CHOICES, value=["kadin-tisort", "kadin-pantolon", "kadin-elbise"],
+                cats = gr.CheckboxGroup(list(ALL_CATEGORIES), value=["kadin-t-shirt", "kadin-jean", "kadin-elbise"],
                                         label="Kategoriler")
                 with gr.Row():
-                    limit = gr.Slider(2, 100, value=10, step=1, label="Kategori başına ürün")
+                    limit = gr.Slider(0, 500, value=0, step=10, label="Kategori başına yeni ürün (0 = tümü)")
                     delay = gr.Slider(3, 15, value=4, step=1, label="İstek arası bekleme (sn)")
                 collect_btn = gr.Button("① Veri Topla")
                 collect_log = gr.Textbox(label="Kazıma günlüğü", lines=8, max_lines=12, autoscroll=True)
-                gr.Markdown("<small>Gerçek tarayıcı, insan hızında. Site engellerse tarama durur; koruma aşılmaz. "
-                            "Manken fotoğrafları yalnız yerelde `dataset/defacto/` altında tutulur (git dışı).</small>")
-            with gr.Accordion("③ Makine Öğrenmesi Düzeltmesi", open=True):
-                train_btn = gr.Button("③ Modeli Eğit", variant="secondary")
-                train_md = gr.Markdown("Fizik tahmini korunur; model yalnız sistematik sapmayı (kalıntıyı) öğrenir. "
-                                       "Başarı, modelin hiç görmediği ürünlerde ölçülür.")
-                train_table = gr.HTML()
+                gr.Markdown("<small>Liste sayfası sonuna kadar kaydırılır; veri setinde olan ürünler sayfası açılmadan "
+                            "atlanır. Tüm katalog için terminal: `python -m vton.scraper.defacto --all`. "
+                            "Site engellerse tarama durur; koruma aşılmaz.</small>")
 
-    gr.Markdown("### ④ Ürün İncele")
-    product_dd = gr.Dropdown(label="Ürün seçin", choices=[], interactive=True)
+    gr.Markdown("### ④ Ürün Ara")
+    with gr.Row():
+        query = gr.Textbox(label="Ara (ad, ürün no, kategori, kalıp)", placeholder="ör. jean oversize, 3376831, elbise",
+                           scale=3)
+        found = gr.Markdown()
+    results = gr.Radio(label="Sonuçlar", choices=[], interactive=True)
     with gr.Row(equal_height=False):
-        product_gallery = gr.Gallery(label="Görseller (otomatik yön sınıflandırması)", columns=3, height=380, scale=2)
+        product_gallery = gr.Gallery(label="Görseller", columns=3, height=380, scale=2)
         with gr.Column(scale=3):
             product_md = gr.Markdown()
             product_table = gr.HTML()
 
-    view_outputs = [cards, status, by_measure, by_fit, scatter, product_dd, ds_info, ds_table]
+    view_outputs = [goal, status, by_measure, by_fit, chart, ds_info, ds_table]
     demo.load(refresh_view, None, view_outputs)
+    demo.load(search_products, [query], [results, found])
     calc_btn.click(compute_accuracy, [with_body], view_outputs)
     collect_btn.click(collect_data, [cats, limit, delay], [collect_log]).then(refresh_view, None, view_outputs)
-    train_btn.click(train_model, None, [train_md, train_table, cards, scatter])
-    product_dd.change(product_detail, [product_dd], [product_gallery, product_table, product_md])
+    train_btn.click(train_model, None, [train_md, goal, chart])
+    query.submit(search_products, [query], [results, found])
+    query.change(search_products, [query], [results, found])
+    results.change(product_detail, [results], [product_gallery, product_table, product_md])

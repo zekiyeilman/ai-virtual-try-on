@@ -204,7 +204,7 @@ def heatmap_self_consistency(gt: dict, router, landmarks, shape: Tuple[int, int]
     tol, _ = FitHeatmapNode.get_stretch_tolerance_cm(gt["fabric_stretch_app"])
     lms = landmarks if landmarks is not None else canonical_landmarks()
     zones, _ = FitHeatmapNode._zones(route, lms, shape[0], shape[1], spec.extra_metrics, um, tol, "front")
-    status = {nm: (round(float(e), 1), ease_label(float(e), fit_key, nm)) for nm, _, e, _, _ in zones}
+    status = {nm: (round(float(e), 1), ease_label(float(e), fit_key, nm)) for nm, _, e, *_ in zones}
     tight = [nm for nm, (_, lbl) in status.items() if lbl.startswith("Dar")]
     rec, _ = router.recommend_size(um, gender, gt["garment_type"], gt["fabric_stretch_app"])
     return {"pass": not tight, "tight_zones": tight, "zones": status, "recommended_size": rec,

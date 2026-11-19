@@ -17,6 +17,108 @@ from PIL import Image
 
 from ..category_router import CategoryRouter, get_global_models
 
+# SegFormer (mattmdjaga/segformer_b2_clothes) — kıyafetin ÖNÜNDE kalabilen vücut parçaları
+OCCLUDER_LABELS = (14, 15)          # sol / sağ kol (el dahil)
+OCCLUSION_BANDS = 14                # dışbükey zarfın hesaplandığı yatay şerit sayısı
+
+
+def occlusion_fill_region(pred_seg: np.ndarray, garment_mask: np.ndarray, n_bands: int = OCCLUSION_BANDS) -> np.ndarray:
+    """Kıyafetin önündeki el/kol piksellerinden kıyafete ait olması gerekenler (bool maske).
+
+    Kıyafet satırları `n_bands` yatay şeride bölünür; her şeritte kıyafetin dışbükey zarfı içinde kalan kol/el
+    pikselleri kapanmış kıyafettir (ör. cebe sokulmuş el kemerde çentik açar). Şerit bazlı zarf, iki bacak
+    arasını veya gövde yanında sarkan kolları doldurmaz: o bölgeler ya arka plan/bacaktır ya da zarfın dışında
+    kalır. Parmak kenarlarındaki ince boşluklar için kol maskesi hafifçe genişletilir."""
+    g = garment_mask > 0
+    rows = np.flatnonzero(g.any(axis=1))
+    if rows.size < 8:
+        return np.zeros_like(g)
+    occ = np.isin(pred_seg, OCCLUDER_LABELS)
+    if not occ.any():
+        return np.zeros_like(g)
+    occ = cv2.dilate(occ.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))) > 0
+    hull = np.zeros(g.shape, np.uint8)
+    edges = np.linspace(rows[0], rows[-1] + 1, n_bands + 1).astype(int)
+    for y0, y1 in zip(edges[:-1], edges[1:]):  # şerit döngüsü (≤14), piksel döngüsü değil
+        ys, xs = np.nonzero(g[y0:y1])
+        if xs.size < 3:
+            continue
+        pts = np.stack([xs, ys + y0], axis=1).astype(np.int32)
+        band = np.zeros_like(hull)
+        cv2.fillConvexPoly(band, cv2.convexHull(pts), 1)
+        band[:y0], band[y1:] = 0, 0
+        hull |= band
+    return (hull > 0) & occ & ~g
+
+
+def fill_from_source(image_bgr: np.ndarray, hole: np.ndarray, source: np.ndarray) -> np.ndarray:
+    """`hole` piksellerini YALNIZ `source` piksellerinden (kumaş) doldurur.
+
+    1) Çok ölçekli normalize konvolüsyon: kaynak dışındaki her piksele kumaşın yerel rengi (taban). `cv2.inpaint`
+       deliğin sınırındaki ten/arka plan rengini de çektiği için kullanılmaz.
+    2) Doku: deliğin hemen altındaki gerçek kumaş (aynı doku yönü) Poisson karışımıyla (`seamlessClone`)
+       tabana yerleştirilir; sınırdaki renk/ışık farkı erir, kot damarı gibi doku korunur."""
+    base = image_bgr.astype(np.float32)
+    src = source.astype(np.float32)
+    weighted = base * src[..., None]
+    todo = ~source
+    for sigma in (3, 7, 15, 31, 63, 127):
+        if not todo.any():
+            break
+        den = cv2.GaussianBlur(src, (0, 0), sigma)
+        num = cv2.GaussianBlur(weighted, (0, 0), sigma)
+        ok = todo & (den > 0.05)
+        base[ok] = num[ok] / den[ok, None]
+        todo &= ~ok
+    base = np.clip(base, 0, 255).astype(np.uint8)
+    out = image_bgr.copy()
+    out[hole] = base[hole]
+
+    rows = np.flatnonzero(hole.any(axis=1))
+    if rows.size == 0:
+        return out
+    span = int(rows[-1] - rows[0] + 1)
+    patch = np.roll(np.where(source[..., None], image_bgr, base), -(span + 24), axis=0)
+    pad = 2
+    dst = cv2.copyMakeBorder(base, pad, pad, pad, pad, cv2.BORDER_REFLECT)
+    pat = cv2.copyMakeBorder(patch, pad, pad, pad, pad, cv2.BORDER_REFLECT)
+    m = cv2.copyMakeBorder(hole.astype(np.uint8) * 255, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
+    x, y, w, h = cv2.boundingRect(m)
+    try:
+        blended = cv2.seamlessClone(pat, dst, m, (x + w // 2, y + h // 2), cv2.NORMAL_CLONE)
+        out[hole] = blended[pad:-pad, pad:-pad][hole]
+    except cv2.error:
+        pass  # dokusuz taban dolgu yeterli
+    return out
+
+
+def skin_like(image_bgr: np.ndarray) -> np.ndarray:
+    """YCrCb ten aralığı (Chai & Ngan). Yalnız kol/el yakınında kullanılır; bej kumaşı yanlış silmesin."""
+    ycc = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2YCrCb)
+    cr, cb = ycc[..., 1], ycc[..., 2]
+    return (cr >= 135) & (cr <= 180) & (cb >= 85) & (cb <= 135)
+
+
+def fill_occluded_garment(image_bgr: np.ndarray, pred_seg: np.ndarray, mask: np.ndarray):
+    """Kapanmış kıyafet bölgesini maskeye katar ve altındaki el/kol görüntüsünü çevredeki kumaştan doldurur."""
+    fill = occlusion_fill_region(pred_seg, mask)
+    if not fill.any():
+        return image_bgr, mask
+    g = mask > 0
+    # kol/ele bitişik kıyafet pikselleri (parmak kenarı, ten hâlesi) de yeniden boyanır ama maskede kalır
+    occ = np.isin(pred_seg, OCCLUDER_LABELS).astype(np.uint8)
+    ell = lambda k: cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    occ_near = cv2.dilate(occ, ell(11)) > 0
+    # SegFormer'ın kıyafet sandığı parmak uçları: kola 45 px'ten yakın ten renkli kıyafet pikselleri
+    fingers = g & skin_like(image_bgr) & (cv2.dilate(occ, ell(91)) > 0)
+    fingers = cv2.dilate(fingers.astype(np.uint8), ell(7)) > 0
+    hole = fill | ((occ_near | fingers) & g)
+    shadow_ring = cv2.dilate(hole.astype(np.uint8), ell(31)) > 0   # elin kumaşa düşen gölgesi kaynak olmasın
+    source = g & ~shadow_ring
+    filled = fill_from_source(image_bgr, hole, source if source.sum() > 500 else g & ~hole)
+    print(f"[Node-01] Kıyafet önündeki el/kol kapanması dolduruldu ({int(fill.sum())} px).")
+    return filled, np.where(fill, 255, mask).astype(np.uint8)
+
 
 class SegFormerNode:
     def __init__(self, model_id: str = "mattmdjaga/segformer_b2_clothes"):
@@ -238,6 +340,9 @@ class SegFormerNode:
         print("[Node-01] Manken algılandı. Global SegFormer ile kategoriye duyarlı segmentasyon yapılıyor...")
         # Strictly exclude non-garment anatomy & footwear classes [1,2,3,9,10,11,12,13,14,15,16]
         mask = np.where(np.isin(pred_seg, target_classes), 255, 0).astype(np.uint8)
+        if np.any(mask):
+            # Cebe sokulmuş el / kıyafetin önündeki kol: kemerde çentik ve delik bırakmasın
+            image_cv, mask = fill_occluded_garment(image_cv, pred_seg, mask)
 
         if not np.any(mask):
             fallback_classes = CategoryRouter.get_segformer_target_labels(garment_type, include_fallback=True)

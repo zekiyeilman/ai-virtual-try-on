@@ -209,7 +209,10 @@ class FitHeatmapNode:
     # 2) Bölgesel bolluk profili
     # ------------------------------------------------------------------
     @staticmethod
-    def _zones(route, landmarks, h: int, w: int, em: Dict[str, float], um: Dict[str, float], stretch_tol: float, orientation: str):
+    def _zones(route, landmarks, h: int, w: int, em: Dict[str, float], um: Dict[str, float], stretch_tol: float,
+               orientation: str, waist_body_cm: Optional[float] = None):
+        """Bölgeler: (ad, satır_y, etkin_bolluk, ham_fark, vücut_yarı_px, vücut_çevre, kıyafet_çevre).
+        waist_body_cm: alt giyimde kemerin OTURDUĞU hizadaki vücut çevresi (düşük bel → kalçaya yakın)."""
         lm = landmarks.landmark
         sh_y = 0.5 * (lm[11].y + lm[12].y) * h
         hip_y = 0.5 * (lm[23].y + lm[24].y) * h
@@ -234,10 +237,11 @@ class FitHeatmapNode:
             return d + tol if d < 0 else d  # esneklik yalnızca darlığı tolere eder
 
         cat = route.canonical_category
-        zones = []  # (ad, y, ease_eff_cm, raw_diff_cm, body_half_px)
+        zones = []  # (ad, y, ease_eff_cm, raw_diff_cm, body_half_px, body_circ, garment_circ)
         if cat == "lower_body":
-            zones.append(("BEL", hip_y - 0.25 * T, eff(g_wa, u_wa), g_wa - u_wa, half_px("waist")))
-            zones.append(("KALÇA", hip_y + 0.05 * T, eff(g_hi, u_hi), g_hi - u_hi, half_px("hips")))
+            u_band = float(waist_body_cm) if waist_body_cm else u_wa
+            zones.append(("BEL", hip_y - 0.25 * T, eff(g_wa, u_band), g_wa - u_band, half_px("waist"), u_band, g_wa))
+            zones.append(("KALÇA", hip_y + 0.05 * T, eff(g_hi, u_hi), g_hi - u_hi, half_px("hips"), u_hi, g_hi))
             if route.sub_category == "pants":
                 for nm, y, gk, uk in (
                     ("UYLUK", hip_y + 0.30 * T, "garment_thigh_3d_cm", "user_thigh_3d_cm"),
@@ -249,15 +253,15 @@ class FitHeatmapNode:
                         e = eff(g, u)
                         if nm == "PAÇA":
                             e = min(e, 12.0)  # paça ağzı tasarım ölçüsüdür, konforu belirlemez
-                        zones.append((nm, y, e, g - u, 0.0))
+                        zones.append((nm, y, e, g - u, 0.0, u, g))
             else:
-                zones.append(("ETEK UCU", knee_y, min(max(eff(g_hi, u_hi), 0.0) * 1.3 + 4.0, 12.0), (g_hi - u_hi) * 1.3 + 4.0, 0.0))
+                zones.append(("ETEK UCU", knee_y, min(max(eff(g_hi, u_hi), 0.0) * 1.3 + 4.0, 12.0), (g_hi - u_hi) * 1.3 + 4.0, 0.0, None, None))
         else:
-            zones.append(("GÖĞÜS", sh_y + 0.26 * T, eff(g_ch, u_ch), g_ch - u_ch, half_px("chest")))
-            zones.append(("BEL", sh_y + 0.62 * T, eff(g_wa, u_wa), g_wa - u_wa, half_px("waist")))
-            zones.append(("KALÇA", hip_y + 0.08 * T, eff(g_hi, u_hi), g_hi - u_hi, half_px("hips")))
+            zones.append(("GÖĞÜS", sh_y + 0.26 * T, eff(g_ch, u_ch), g_ch - u_ch, half_px("chest"), u_ch, g_ch))
+            zones.append(("BEL", sh_y + 0.62 * T, eff(g_wa, u_wa), g_wa - u_wa, half_px("waist"), u_wa, g_wa))
+            zones.append(("KALÇA", hip_y + 0.08 * T, eff(g_hi, u_hi), g_hi - u_hi, half_px("hips"), u_hi, g_hi))
             if cat == "full_body":
-                zones.append(("ETEK UCU", knee_y, min(max(eff(g_hi, u_hi), 0.0) * 1.3 + 4.0, 12.0), (g_hi - u_hi) * 1.3 + 4.0, 0.0))
+                zones.append(("ETEK UCU", knee_y, min(max(eff(g_hi, u_hi), 0.0) * 1.3 + 4.0, 12.0), (g_hi - u_hi) * 1.3 + 4.0, 0.0, None, None))
         return zones, (sh_y, hip_y, knee_y, ank_y, T)
 
     # ------------------------------------------------------------------
@@ -280,6 +284,8 @@ class FitHeatmapNode:
         scale_spec=None,
         gender: str = "Kadın",
         orientation: str = "front",
+        waist_verdict: Optional[dict] = None,
+        recommendation: Optional[tuple] = None,
         **_ignored,
     ) -> np.ndarray:
         out = image.copy()
@@ -308,7 +314,9 @@ class FitHeatmapNode:
             self.last_heatmap_stats = {}
             return out
 
-        zones, (sh_y, hip_y, knee_y, ank_y, T) = self._zones(route, landmarks, h, w, em, um, stretch_tol, orientation)
+        zones, (sh_y, hip_y, knee_y, ank_y, T) = self._zones(
+            route, landmarks, h, w, em, um, stretch_tol, orientation,
+            waist_body_cm=(waist_verdict or {}).get("body_at_band_cm"))
 
         # --- Gerçek vücut ---
         torso_zone_rows = [z[1] for z in zones if z[4] > 0]
@@ -359,18 +367,21 @@ class FitHeatmapNode:
             blended = self._blend_layer(blended, b_layer, clip_mask=clip, opacity=1.0)
 
         # --- İstatistikler ---
-        recommended, size_costs = CategoryRouter().recommend_size(um, gender, garment_type, fabric_stretch)
+        if recommendation:   # ürüne özgü öneri (motor: tasarlanan bolluğa eşleme)
+            recommended, size_costs = recommendation
+        else:
+            recommended, size_costs = CategoryRouter().recommend_size(um, gender, garment_type, fabric_stretch)
         weights = {"GÖĞÜS": 1.0, "BEL": 0.6, "KALÇA": 0.8, "UYLUK": 0.7, "DİZ": 0.4, "PAÇA": 0.2, "ETEK UCU": 0.2}
         loose_lim = {"skinny": 6.0, "slim": 10.0, "regular": 16.0, "oversize": 32.0}[fit_key]
         penalty = 0.0
-        for nm, _, e_eff, _, _ in zones:
+        for nm, _, e_eff, *_ in zones:
             wgt = weights.get(nm, 0.5)
             penalty += wgt * (6.0 * max(0.0, -e_eff) + 1.0 * max(0.0, e_eff - loose_lim))
         comfort = int(np.clip(100.0 - penalty, 15.0, 100.0))
 
         zone_telemetry = {}
         callouts = []
-        for nm, y, e_eff, raw, _ in zones:
+        for nm, y, e_eff, raw, *_ in zones:
             yi = int(np.clip(round(y), 0, h - 1))
             g_row = G[yi]
             b_row = B[yi] & g_row
@@ -397,11 +408,93 @@ class FitHeatmapNode:
             "garment_mask_px": int(np.count_nonzero(G)),
             "overhang_px": int(np.count_nonzero(gap)),
             "zones": zone_telemetry,
+            "waist_verdict": waist_verdict,
         }
 
-        return self._annotate(
+        annotated = self._annotate(
             blended, callouts, fit_key, fit_type, desired_size, recommended, comfort, stretch_name
         )
+        try:
+            panel = self._section_panel(annotated.shape[0], zones, fit_key, gender, waist_verdict, desired_size)
+            return np.hstack([annotated, panel])
+        except Exception as e:  # panel çizimi ana çıktıyı asla bozmasın
+            print(f"[Heatmap] Kesit paneli atlandı: {e}")
+            return annotated
+
+    # ------------------------------------------------------------------
+    # Kesit paneli: her bölgede yukarıdan bakış (vücut elipsi vs kıyafet elipsi)
+    # ------------------------------------------------------------------
+    def _section_panel(self, h: int, zones, fit_key: str, gender: str, waist_verdict: Optional[dict],
+                       desired_size: str) -> np.ndarray:
+        from ..models.ansur import Ansur3DTo2DConverter
+
+        conv = Ansur3DTo2DConverter()
+        part_of = {"GÖĞÜS": "chest", "BEL": "waist", "KALÇA": "hips"}
+        items = [z for z in zones if z[5] and z[6]]
+        pw = int(max(360, h * 0.30))
+        panel = np.full((h, pw, 3), (32, 30, 28), np.uint8)
+        s = pw / 520.0
+        f_title, f_lab, f_small = _font(int(30 * s), True), _font(int(24 * s), True), _font(int(19 * s), False)
+        texts = [((int(20 * s), int(18 * s)), f"Kesit görünümü · {str(desired_size).upper()}", f_title, (255, 255, 255)),
+                 ((int(20 * s), int(58 * s)), "Yukarıdan bakış: mavi = vücudun, renkli = kıyafet", f_small, (200, 200, 200))]
+        top = int(96 * s)
+        badge_h = 0
+        if waist_verdict and waist_verdict.get("code") in ("falls", "slides", "tight"):
+            badge_h = int(78 * s)
+            col = (40, 40, 220) if waist_verdict["code"] in ("falls", "tight") else (30, 150, 245)
+            cv2.rectangle(panel, (int(14 * s), top), (pw - int(14 * s), top + badge_h - int(10 * s)), col, -1)
+            head = {"falls": "! KEMERSİZ BELDEN DÜŞER", "slides": "! BEL BOL: KALÇAYA KAYAR",
+                    "tight": "! BEL KAPANMAZ"}[waist_verdict["code"]]
+            texts.append(((int(26 * s), top + int(6 * s)), head, f_lab, (255, 255, 255)))
+            texts.append(((int(26 * s), top + int(38 * s)),
+                          f"Kemer {waist_verdict.get('garment_waist_cm', 0):.0f} cm · vücut (kemer hizası) "
+                          f"{waist_verdict.get('body_at_band_cm', 0):.0f} cm", f_small, (255, 255, 255)))
+        top += badge_h
+        n = max(len(items), 1)
+        cell = (h - top - int(20 * s)) / n
+        for i, (nm, _, e_eff, raw, _, u, g) in enumerate(items):
+            y0 = int(top + i * cell)
+            cy = int(y0 + cell * 0.55)
+            part = part_of.get(nm)
+            if part:
+                uw = conv.circumference_to_width(u, part, gender=gender)
+                ud = conv.circumference_to_depth(u, part, gender=gender)
+            else:  # bacak kesiti ≈ daire
+                uw = ud = u / np.pi
+            k = g / max(u, 1e-3)                       # çevre oranı → elips eksen oranı
+            gw, gd = uw * k, ud * k
+            max_ax = max(gw, uw) * 0.5
+            px_per_cm = min((pw * 0.25) / max(max_ax, 1.0), (cell * 0.40) / max(max(gd, ud) * 0.5, 1.0))
+            cx = int(pw * 0.29)
+            col = tuple(int(c) for c in ease_to_bgr(np.array([e_eff]))[0])
+            g_ax = (max(2, int(gw * 0.5 * px_per_cm)), max(2, int(gd * 0.5 * px_per_cm)))
+            b_ax = (max(2, int(uw * 0.5 * px_per_cm)), max(2, int(ud * 0.5 * px_per_cm)))
+            layer = panel.copy()
+            if k >= 1.0:
+                cv2.ellipse(layer, (cx, cy), g_ax, 0, 0, 360, col, -1, cv2.LINE_AA)            # hava boşluğu
+                cv2.ellipse(layer, (cx, cy), b_ax, 0, 0, 360, (150, 110, 40), -1, cv2.LINE_AA)  # vücut
+            else:
+                cv2.ellipse(layer, (cx, cy), b_ax, 0, 0, 360, (150, 110, 40), -1, cv2.LINE_AA)
+                cv2.ellipse(layer, (cx, cy), g_ax, 0, 0, 360, (40, 40, 230), -1, cv2.LINE_AA)   # sıkıştırma
+            panel = cv2.addWeighted(layer, 0.85, panel, 0.15, 0)
+            cv2.ellipse(panel, (cx, cy), b_ax, 0, 0, 360, (255, 200, 30), max(1, int(2 * s)), cv2.LINE_AA)
+            cv2.ellipse(panel, (cx, cy), g_ax, 0, 0, 360, (255, 255, 255), max(1, int(2 * s)), cv2.LINE_AA)
+            tx = int(pw * 0.58)
+            ty = int(y0 + cell * 0.5 - 55 * s)
+            texts.append(((tx, ty), f"{nm}", f_lab, (255, 255, 255)))
+            texts.append(((tx, ty + int(30 * s)), f"Vücut    {u:.0f} cm", f_small, (255, 210, 120)))
+            texts.append(((tx, ty + int(54 * s)), f"Kıyafet  {g:.0f} cm", f_small, (235, 235, 235)))
+            texts.append(((tx, ty + int(80 * s)), f"{raw:+.1f} cm", f_lab, tuple(int(c) for c in col)))
+            texts.append(((tx, ty + int(108 * s)), ease_label(e_eff, fit_key, nm), f_small, (220, 220, 220)))
+            if i < n - 1:
+                cv2.line(panel, (int(14 * s), int(y0 + cell)), (pw - int(14 * s), int(y0 + cell)), (70, 70, 70), 1)
+        if f_title is None or Image is None:
+            return panel
+        pil = Image.fromarray(cv2.cvtColor(panel, cv2.COLOR_BGR2RGB))
+        draw = ImageDraw.Draw(pil)
+        for (x, y), txt, fnt, col_bgr in texts:
+            draw.text((int(x), int(y)), txt, font=fnt, fill=(int(col_bgr[2]), int(col_bgr[1]), int(col_bgr[0])))
+        return cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR)
 
     # ------------------------------------------------------------------
     # Etiketler, renk skalası, özet kartı (PIL ile Türkçe karakter desteği)

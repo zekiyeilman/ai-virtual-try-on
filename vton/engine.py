@@ -17,7 +17,7 @@ Resolves:
 import json
 import math
 import os
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -732,6 +732,180 @@ class VTONEngine:
         ]
         return "\n".join(lines)
 
+    def _apply_fit_effects(self, dressed_bgr, worn_mask, route, user_bgr, landmarks, user_measurements,
+                           fabric_stretch, cm_per_px, orientation):
+        """Bol bel: pantolonun kemerle tutulduğu varsayılarak fazla çevre görünür kılınır (`fit_effects`).
+        Karar (`last_waist_verdict`) rapora ve ısı haritasına gider."""
+        from .fit_effects import apply_waist_gap, band_body_circumference, waist_verdict
+
+        self.last_waist_verdict = None
+        if route.canonical_category != "lower_body" or not user_measurements or worn_mask is None:
+            return dressed_bgr, worn_mask
+        em = getattr(self.last_scale_spec, "extra_metrics", None) or {}
+        g_waist = em.get("garment_waist_3d_cm")
+        if not g_waist:
+            return dressed_bgr, worn_mask
+        h = dressed_bgr.shape[0]
+        lm = landmarks.landmark
+        sh_y = 0.5 * (lm[11].y + lm[12].y) * h
+        hip_y = 0.5 * (lm[23].y + lm[24].y) * h
+        waist_y = sh_y + 0.62 * (hip_y - sh_y)
+        mask_u8 = worn_mask if worn_mask.ndim == 2 else worn_mask[..., 0]
+        mask_u8 = np.where(mask_u8 > 127, 255, 0).astype(np.uint8)
+        rows = np.flatnonzero(mask_u8.any(axis=1))
+        if rows.size == 0:
+            return dressed_bgr, worn_mask
+        u_waist = float(user_measurements.get("waist", 70.0))
+        u_hip = float(user_measurements.get("hips", 95.0))
+        rise = self._waistband_rise(route, fabric_stretch)
+        if rise is not None:   # kemerin oturduğu hiza üründen: mankende bel→kalça arasında nereye oturuyorsa
+            band_body = u_waist + rise * (u_hip - u_waist)
+        else:                  # yedek: render'daki kemer satırının iskelete göre konumu
+            band_body = band_body_circumference(u_waist, u_hip, float(rows[0]), waist_y, hip_y)
+        verdict = waist_verdict(float(g_waist), band_body, u_hip, CategoryRouter.stretch_tolerance_cm(fabric_stretch))
+        verdict["garment_waist_cm"] = round(float(g_waist), 1)
+        verdict["body_at_band_cm"] = round(band_body, 1)
+        verdict["rise"] = None if rise is None else round(rise, 2)
+        self.last_waist_verdict = verdict
+        if verdict["code"] not in ("slides", "falls") or orientation == "side":
+            return dressed_bgr, worn_mask
+        seg = self._get_user_seg_map(user_bgr)
+        protect = None
+        if seg is not None and seg.shape[:2] == mask_u8.shape:
+            protect = cv2.dilate(np.isin(seg, (14, 15)).astype(np.uint8), np.ones((5, 5), np.uint8))
+        r = apply_waist_gap(dressed_bgr, mask_u8, verdict["excess_cm"], cm_per_px, protect=protect)
+        print(f"[FitEffects] {verdict['text']}")
+        return r["image"], r["mask"]
+
+    def recommend_for_product(self, garment_type, fit_type, fabric_stretch, gender, um, model_worn_size,
+                              cm_per_px, desired_size):
+        """Tasarlanan bolluğa eşleme: mankenin giydiği beden, tasarımcının amaçladığı oturuşu temsil eder.
+        Bölge başına amaçlanan bolluk = kıyafet(manken bedeni) − manken vücudu. Kullanıcı için her bedenin
+        bolluğu bu hedefe ne kadar yakın? Darlık 3 kat cezalı. Manken ölçüsü/ürün ölçüsü yoksa None (genel tablo)."""
+        from .garment_dims import ANCHOR_MEASURES
+
+        resolver = getattr(self, "last_dims_resolver", None)
+        meta = (resolver.model_meta if resolver is not None else {}) or {}
+        if resolver is None or not resolver.active or not meta.get("worn_size"):
+            return None
+        route = CategoryRouter.resolve_route(garment_type)
+        chart = self.router.compute_size_chart_comparison(
+            garment_type, fit_type, fabric_stretch, gender, um, cm_per_px,
+            base_length_cm=getattr(self, "last_garment_length_cm", 66.0), model_worn_size=model_worn_size,
+            selected_size=CategoryRouter.normalize_size_label(desired_size))
+        worn = CategoryRouter.normalize_size_label(meta["worn_size"])
+        if worn not in chart:
+            return None
+        rise = self._waistband_rise(route, fabric_stretch) if route.canonical_category == "lower_body" else 0.0
+        rise = 0.0 if rise is None else rise
+
+        def body(src, part):
+            w, h = src.get("waist"), src.get("hips")
+            if part == "waist" and route.canonical_category == "lower_body" and w and h:
+                return w + rise * (h - w)
+            return src.get(part)
+
+        model_b = {"chest": meta.get("chest_cm"), "waist": meta.get("waist_cm"), "hips": meta.get("hip_cm")}
+        user_b = {k: float(um.get(k)) for k in ("chest", "waist", "hips") if um.get(k)}
+        parts = {"chest_3d": "chest", "waist_3d": "waist", "hips_3d": "hips"}
+        keys = [k for k in ANCHOR_MEASURES.get(route.canonical_category, ()) if k in parts]
+        tol = CategoryRouter.stretch_tolerance_cm(fabric_stretch) * 0.5
+        costs = {}
+        for sz, row in chart.items():
+            c, used = 0.0, 0
+            for k in keys:
+                part = parts[k]
+                mb, ub = body(model_b, part), body(user_b, part)
+                if not mb or not ub:
+                    continue
+                target = float(chart[worn][f"{part}_3d_cm"]) - float(mb)
+                d = (float(row[f"{part}_3d_cm"]) - float(ub)) - target
+                c += 3.0 * max(0.0, -d - tol) + 1.0 * max(0.0, d)
+                used += 1
+            if used:
+                costs[sz] = round(c, 2)
+        if not costs:
+            return None
+        order = list(costs)
+        # eşitlikte büyük beden: dar gelen giyilemez, bol gelen giyilebilir
+        best = min(order, key=lambda z: (round(costs[z], 1), -order.index(z)))
+        print(f"[Öneri] Tasarlanan bolluğa göre önerilen beden: {best} | maliyetler: {costs}")
+        return best, costs
+
+    def _waistband_rise(self, route, fabric_stretch) -> Optional[float]:
+        """Kemerin oturduğu yükseklik (0 = doğal bel, 1 = kalça). Mankenin giydiği bedenin kemer çevresi mankene
+        tam oturur varsayımıyla: rise = (kemer − manken beli) / (manken kalçası − manken beli). Düşük bel jean
+        → ~0,6; yüksek bel → ~0. Manken ölçüsü yoksa None."""
+        resolver = getattr(self, "last_dims_resolver", None)
+        if resolver is None:
+            return None
+        g_worn = resolver.waist_at_worn(route)
+        meta = resolver.model_meta or {}
+        mw, mh = meta.get("waist_cm"), meta.get("hip_cm")
+        if not g_worn or not mw or not mh or mh - mw < 8:
+            return None
+        g_eff = g_worn - CategoryRouter.stretch_tolerance_cm(fabric_stretch) * 0.5   # esneyen kemer biraz daha yukarı oturur
+        return float(np.clip((g_eff - mw) / (mh - mw), 0.0, 1.0))
+
+    def _build_dims_resolver(self, product_record, use_ml: bool, scraped: bool, original_on_jpg_path: str,
+                             model_worn_size: str):
+        """Kıyafet ölçü kaynağı. Manken ölçüleri: DeFacto ürün kaydı ya da Trendyol kalibrasyon belleği
+        (`kazilan_gercek_olculer`). Elle yüklenen kıyafette manken/fotoğraf bilgisi kullanılmaz."""
+        from .garment_dims import GarmentDimsResolver
+
+        meta, ref = None, None
+        if scraped:
+            if not product_record:
+                self.load_calibration(str(CALIBRATION_JSON))
+                gt = (self.calibration_data or {}).get("kazilan_gercek_olculer", {}) if isinstance(
+                    self.calibration_data, dict) else {}
+                if gt:
+                    meta = {"height_cm": gt.get("manken_boy"), "chest_cm": gt.get("manken_gogus"),
+                            "waist_cm": gt.get("manken_bel"), "hip_cm": gt.get("manken_kalca"),
+                            "worn_size": model_worn_size}
+            folder = os.path.dirname(os.path.abspath(original_on_jpg_path or ""))
+            cand = os.path.join(folder, "olcu_ref.jpg")
+            ref = cand if os.path.exists(cand) else None
+        return GarmentDimsResolver(product_record if scraped else None, use_ml=use_ml, model_meta=meta, ref_photo=ref)
+
+    def fit_summary(self, desired_size: str, user_measurements: Dict[str, float], garment_type: str,
+                    fabric_stretch: str) -> List[Dict[str, object]]:
+        """Arayüz özeti: ölçü başına ürünün GERÇEK ölçüsü (tablo varsa), bizim tahminimiz, fark ve kullanıcının
+        vücuduna göre uyum. Değerler düz serili (yarım çevre) cm; boy doğrudan."""
+        resolver = getattr(self, "last_dims_resolver", None)
+        size = CategoryRouter.normalize_size_label(desired_size)
+        bd = (getattr(resolver, "last_breakdown", {}) or {}).get(size, {})
+        if not bd:
+            return []
+        route = CategoryRouter.resolve_route(garment_type)
+        from .garment_dims import ANCHOR_MEASURES
+
+        names = {"chest_3d": ("Göğüs", "chest"), "waist_3d": ("Bel", "waist"), "hips_3d": ("Basen", "hips"),
+                 "length_cm": ("Boy", None)}
+        tol = CategoryRouter.stretch_tolerance_cm(fabric_stretch)
+        rows = []
+        for key in ANCHOR_MEASURES.get(route.canonical_category, ("chest_3d", "length_cm")):
+            b = bd.get(key)
+            if not b:
+                continue
+            label, body_key = names[key]
+            half = (lambda v: None if v is None else round(float(v) / (1.0 if key == "length_cm" else 2.0), 1))
+            real, est, used = half(b["table"]), half(b["estimate"]), half(b["used"])
+            row = {"measure": label, "real": real, "estimate": est, "estimate_src": b["estimate_src"],
+                   "used": used, "used_src": b["used_src"]}
+            if real is not None and est is not None:
+                row["err_cm"] = round(est - real, 1)
+                row["err_pct"] = round(abs(est - real) / real * 100.0, 1)
+            if body_key:
+                body_half = float(user_measurements.get(body_key, 0.0)) / 2.0
+                ease = (used - body_half) * 2.0  # çevre farkı
+                row["body"] = round(body_half, 1)
+                row["ease_cm"] = round(ease, 1)
+                row["status"] = ("🔴 Dar" if ease < -tol else "🟡 Tam / saran" if ease <= 6.0
+                                 else "🟢 Rahat" if ease <= 16.0 else "🟢 Bol / oversize")
+            rows.append(row)
+        return rows
+
     def _dims_source_text(self, scale_spec) -> str:
         resolver = getattr(self.router, "garment_dims_resolver", None)
         if resolver is None or not resolver.active:
@@ -757,13 +931,15 @@ class VTONEngine:
         gender: str = "Kadın",
         product_record: Optional[Dict] = None,
         use_ml_correction: bool = True,
+        scraped_garment: bool = True,
     ) -> str:
         """product_record: kazınan ürünün kaydı (DeFacto `size_table` içerir) → seçilen bedenin gerçek ölçüleri kullanılır.
-        use_ml_correction: tabloda olmayan ölçüler için DeFacto verisiyle eğitilmiş ML düzeltmesi (model dosyası varsa)."""
-        from .garment_dims import GarmentDimsResolver
-
-        resolver = GarmentDimsResolver(product_record, use_ml=use_ml_correction)
+        use_ml_correction: tabloda olmayan ölçüler için öğrenilmiş tahmin (Çapa + Kademe, ML düzeltme).
+        scraped_garment: kıyafet kazınan üründen mi (manken ölçüsü + referans fotoğraf geçerli) yoksa elle mi yüklendi."""
+        resolver = self._build_dims_resolver(product_record, use_ml_correction, scraped_garment,
+                                             original_on_jpg_path, model_worn_size)
         self.router.garment_dims_resolver = resolver if resolver.active else None
+        self.last_dims_resolver = resolver
         print(
             f"\n--- [VTON] GİYDİRME BAŞLIYOR: {user_image_path} "
             f"(Beden: {desired_size} | Kalıp: {fit_type} | Kategori: {garment_type}) ---"
@@ -962,10 +1138,21 @@ class VTONEngine:
                 ref_spec=ref_spec,
                 user_cm_per_pixel=user_cm_per_pixel,
             )
+        dressed_source, worn_mask_for_heatmap = self._apply_fit_effects(
+            dressed_source, worn_mask_for_heatmap, route, user_bgr, user_results.pose_landmarks,
+            user_measurements, fabric_stretch, user_cm_per_pixel, d_inputs.get("orientation", "front"))
         cv2.imwrite(output_name, dressed_source)
         cv2.imwrite(hd_output_name, dressed_source)
 
         heatmap_stats = {}
+        self.last_recommendation = None
+        if user_measurements:
+            try:
+                self.last_recommendation = self.recommend_for_product(
+                    garment_type, fit_type, fabric_stretch, gender, user_measurements, model_worn_size,
+                    user_cm_per_pixel, desired_size)
+            except Exception as e:  # öneri hatası giydirmeyi durdurmaz
+                print(f"[Öneri] Ürüne özgü öneri atlandı: {e}")
         if user_measurements:
             heatmap_image = self.node_03.apply_heatmap_overlay(
                 dressed_source,
@@ -983,6 +1170,8 @@ class VTONEngine:
                 scale_spec=self.last_scale_spec,
                 gender=gender,
                 orientation=d_inputs.get("orientation", "front"),
+                waist_verdict=getattr(self, "last_waist_verdict", None),
+                recommendation=self.last_recommendation,
             )
             heatmap_stats = getattr(self.node_03, "last_heatmap_stats", {}) or {}
             heatmap_output_name = output_name.replace(".jpg", "_heatmap.jpg")
