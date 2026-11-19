@@ -113,3 +113,23 @@ Kaynaklar: [FASHN karşılaştırma](https://fashn.ai/blog/comparing-the-top-4-o
 `tdd` / `verification-before-completion`, `systematic-debugging`, `codebase-design` (mask_generator bölme),
 `karpathy-guidelines`, `research` / `deep-research`, `anthropic-skills:docx` (TÜBİTAK belgeleri),
 `anthropic-skills:skill-creator` ile `scripts/size_sweep.py` etrafında projeye özel "beden testi" skill'i.
+
+## 8. İlk DeFacto benchmark'ı (2026-11-19, n=16 ürün — öneriler için küçük örneklem)
+Komutlar: `python -m vton.scraper.defacto --category kadin-tisort --category kadin-pantolon --category kadin-elbise --category erkek-jean-pantolon --limit 4` → `python evaluate_benchmark.py`. Çıktı `out/benchmark/`.
+- **Vücut ölçeği (kör IPD kalibrasyonu):** boy MAE 23 cm, ±%5 geçme %27, bias −21 cm. Silüet doğru; hata
+  `MediaPipeAdaptiveCalibrator`'da: 4 tanılı örneğin 2'sinde ölçek gerçeğin %68–70'i (2'sinde %95–99). Şüphe: baş yaw
+  düzeltmesi omuz z-farkından (gövde dönüşü) hesaplanıyor; gövdesi dönük pozda IPD şişiyor. Göğüs/bel giyinik
+  silüetten ölçüldüğü için bol kalıpta kıyafet sayılıyor (oversize bel bias +39 cm); regular'da göğüs bias +0.8 cm.
+- **Kıyafet kalıbı:** üst giyim göğüs MAE 6.3 cm (bias −0.5); oversize göğüs 4.5 cm eksik tahmin; pantolon bel MAE 2.0 cm.
+  Elbise boyu sabit 114 cm varsayımı mini/maxi'de 47 cm sapıyor → kazınan `urun_on_boy` kullanılmalı.
+- **Isı haritası öz-tutarlılığı:** 12/12 geçti (manken kendi bedeninde kırmızı yok). Ama `recommend_size` giyilen bedeni
+  yalnız 1/12 tuttu: `STANDARD_SIZE_TABLES` DeFacto'nun bedeninden ~1 beden büyük (DeFacto S mankenleri göğüs 78–84 → bizde XS).
+- **Görsel yön sınıflandırıcı:** site etiketlerine göre %88 (93 görsel); hataların çoğu iskelet bulunamayan crop'lar → "detail".
+
+### 8.1 Tüm bedenlerle doğruluk + ML düzeltme (aynı gün)
+DeFacto'nun farkı ürün başına beden-ölçü tablosu olduğundan karşılaştırma her ürünün TÜM bedenlerine genişletildi
+(`evaluation.garment_size_comparisons`, 13 ürün → 224 ölçüm). Sistem (fizik): ±%5 isabet **%23.2**, ort. % doğruluk
+%87.5, MAE 6.86 cm. `fit_learning.train_correction` (Gradient Boosting, kalıntı öğrenir, 5 katlı ürün bazlı CV — test
+ürünleri eğitimde yok): ±%5 **%47.8**, ort. % doğruluk **%92.0**, MAE 4.62 cm. En büyük kazanç elbise göğüs/bel ve
+üst giyim boyunda. Örneklem küçük; ~200 ürünle tekrar edilmeli. Model henüz motora (`CategoryRouter`) bağlanmadı.
+Arayüz: `app.py` → *📊 Doğruluk & Öğrenme (DeFacto)* sekmesi (`vton/ui_benchmark.py`).

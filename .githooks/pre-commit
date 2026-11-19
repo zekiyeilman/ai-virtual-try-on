@@ -10,7 +10,7 @@ elif [ -x .venv/bin/python ]; then PY=.venv/bin/python
 else PY=python; fi
 
 # 1) Herkese açık depoya gitmemesi gereken dosyalar (.gitignore'u `git add -f` ile aşmaya karşı)
-BLOCKED=$(git diff --cached --name-only --diff-filter=ACM | grep -E '(^|/)user2_[^/]*\.png$|\.docx$|(^|/)generate_tubitak_docx\.py$|(^|/)\.env(\..*)?$|^\.claude/settings\.local\.json$')
+BLOCKED=$(git diff --cached --name-only --diff-filter=ACM | grep -E '(^|/)user2_[^/]*\.png$|\.docx$|(^|/)generate_tubitak_docx\.py$|(^|/)\.env(\..*)?$|^\.claude/settings\.local\.json$|^dataset/defacto/')
 if [ -n "$BLOCKED" ]; then
   echo "pre-commit: kişisel veri/belge commit edilemez (depo herkese açık):"
   echo "$BLOCKED" | sed 's/^/  - /'

@@ -8,6 +8,7 @@ import json
 import numpy as np
 from vton import VTONEngine, SegFormerNode, vton_otonom_boru_hatti
 from vton.paths import goruntu, PROJECT_ROOT
+from vton.ui_benchmark import CSS as BENCHMARK_CSS, build_benchmark_tab
 
 USER_PROFILES_JSON = str(PROJECT_ROOT / "user_profiles.json")
 
@@ -475,116 +476,122 @@ with gr.Blocks(title="VTON 360° Beden, Kalıp & Kumaş Duyarlı Sanal Kabin") a
         "3D ANSUR II antropometrik ısı haritasıyla analiz eder."
     )
 
-    with gr.Row():
-        with gr.Column(scale=1):
-            gr.Markdown("### 1. Ürün & Kalıp Ekosistemi")
-            url_in = gr.Textbox(
-                value="https://www.trendyol-milla.com/trendyolmilla/antrasit-100-pamuk-oversize-genis-kalip-baskili-orme-t-shirt-twoss25ts00148-p-896485014",
-                placeholder="Trendyol Ürün Linki Yapıştırın (Tişört, Pantolon, Etek, Elbise, Gömlek...)",
-                label="Ürün Linki",
-            )
-            fetch_btn = gr.Button("🔗 Linkten Veri, Kalıp ve Beden Tablosu Çek", variant="secondary")
+    with gr.Tabs():
+        with gr.Tab("👕 Sanal Kabin"):
+            gr.Markdown("**① Ürün linkini yapıştırıp verileri çekin → ② profil ve bedeni seçin → ③ *Analiz Et ve Giydir*.**")
+            with gr.Row():
+                with gr.Column(scale=1):
+                    gr.Markdown("### 1. Ürün & Kalıp Ekosistemi")
+                    url_in = gr.Textbox(
+                        value="https://www.trendyol-milla.com/trendyolmilla/antrasit-100-pamuk-oversize-genis-kalip-baskili-orme-t-shirt-twoss25ts00148-p-896485014",
+                        placeholder="Trendyol Ürün Linki Yapıştırın (Tişört, Pantolon, Etek, Elbise, Gömlek...)",
+                        label="Ürün Linki",
+                    )
+                    fetch_btn = gr.Button("🔗 Linkten Veri, Kalıp ve Beden Tablosu Çek", variant="secondary")
 
-            scraper_info = gr.Markdown("Manken, Kalıp ve Beden Tablosu Verileri Burada Gösterilecek...")
-            garment_gallery = gr.Gallery(label="Kazınan Ürün Görselleri (Referans, Ön, Arka, Yan)", height=220, columns=4)
-            garment_in = gr.Image(
-                value=_varsa(goruntu("on.jpg")),
-                label="Giydirilecek Kıyafet (Galeriden seçip veya manuel yükleyebilirsiniz)",
-            )
+                    scraper_info = gr.Markdown("Manken, Kalıp ve Beden Tablosu Verileri Burada Gösterilecek...")
+                    garment_gallery = gr.Gallery(label="Kazınan Ürün Görselleri (Referans, Ön, Arka, Yan)", height=220, columns=4)
+                    garment_in = gr.Image(
+                        value=_varsa(goruntu("on.jpg")),
+                        label="Giydirilecek Kıyafet (Galeriden seçip veya manuel yükleyebilirsiniz)",
+                    )
 
-        with gr.Column(scale=1):
-            gr.Markdown("### 2. Kullanıcı Çekmecesi & Antropometrik Veriler")
+                with gr.Column(scale=1):
+                    gr.Markdown("### 2. Kullanıcı Çekmecesi & Antropometrik Veriler")
 
-            with gr.Accordion("🗄️ Manken & Kullanıcı Profil Çekmecesi (User 1 / User 2 / Erkek / Özel)", open=True):
-                profile_dropdown = gr.Dropdown(
-                    choices=list(initial_profiles.keys()),
-                    value=default_profile_key,
-                    label="Kayıtlı Kullanıcı / Manken Seçin",
-                )
-                with gr.Accordion("➕ Yeni Kullanıcı Profili Ekle / Çekmeceye Kaydet", open=False):
-                    with gr.Row():
-                        new_profile_name = gr.Textbox(
-                            placeholder="Örn: User 3 - Zeynep / Ahmet",
-                            label="Yeni Profil Adı",
-                            scale=2,
+                    with gr.Accordion("🗄️ Manken & Kullanıcı Profil Çekmecesi (User 1 / User 2 / Erkek / Özel)", open=True):
+                        profile_dropdown = gr.Dropdown(
+                            choices=list(initial_profiles.keys()),
+                            value=default_profile_key,
+                            label="Kayıtlı Kullanıcı / Manken Seçin",
                         )
-                        save_profile_btn = gr.Button("💾 Çekmeceye Kaydet", variant="secondary", scale=1)
-                    save_status_md = gr.Markdown("")
+                        with gr.Accordion("➕ Yeni Kullanıcı Profili Ekle / Çekmeceye Kaydet", open=False):
+                            with gr.Row():
+                                new_profile_name = gr.Textbox(
+                                    placeholder="Örn: User 3 - Zeynep / Ahmet",
+                                    label="Yeni Profil Adı",
+                                    scale=2,
+                                )
+                                save_profile_btn = gr.Button("💾 Çekmeceye Kaydet", variant="secondary", scale=1)
+                            save_status_md = gr.Markdown("")
 
-            with gr.Row():
-                user_front = gr.Image(value=_varsa(goruntu("user_on.jpg")), label="Ön Fotoğraf")
-                user_back = gr.Image(value=_varsa(goruntu("user_arka.jpg")), label="Arka Fotoğraf")
-                user_side = gr.Image(value=_varsa(goruntu("user_yan.jpg")), label="Yan Fotoğraf")
+                    with gr.Row():
+                        user_front = gr.Image(value=_varsa(goruntu("user_on.jpg")), label="Ön Fotoğraf")
+                        user_back = gr.Image(value=_varsa(goruntu("user_arka.jpg")), label="Arka Fotoğraf")
+                        user_side = gr.Image(value=_varsa(goruntu("user_yan.jpg")), label="Yan Fotoğraf")
 
-            with gr.Row():
-                gender_in = gr.Radio(choices=["Kadın", "Erkek"], value="Kadın", label="Cinsiyet (ANSUR II Modeli)")
-                height_in = gr.Number(value=164.0, label="Boy (cm)")
-                chest_in = gr.Number(value=92.0, label="Göğüs Çevresi (cm)")
-                waist_in = gr.Number(value=60.0, label="Bel Çevresi (cm)")
-                hips_in = gr.Number(value=89.0, label="Basen Çevresi (cm)")
+                    with gr.Row():
+                        gender_in = gr.Radio(choices=["Kadın", "Erkek"], value="Kadın", label="Cinsiyet (ANSUR II Modeli)")
+                        height_in = gr.Number(value=164.0, label="Boy (cm)")
+                        chest_in = gr.Number(value=92.0, label="Göğüs Çevresi (cm)")
+                        waist_in = gr.Number(value=60.0, label="Bel Çevresi (cm)")
+                        hips_in = gr.Number(value=89.0, label="Basen Çevresi (cm)")
 
-            gr.Markdown("#### 🧵 Kıyafet Kategorisi, Kalıp (Fit), Kumaş Esnekliği ve Beden")
-            with gr.Row():
-                garment_type_in = gr.Dropdown(
-                    choices=GARMENT_CATEGORIES,
-                    value=GARMENT_CATEGORIES[0],
-                    label="Kıyafet Kategorisi",
-                )
-                fit_type_in = gr.Dropdown(
-                    choices=FIT_TYPES,
-                    value=FIT_TYPES[0],
-                    label="Kalıp Tipi (Fit)",
-                )
-            with gr.Row():
-                fabric_stretch_in = gr.Dropdown(
-                    choices=STRETCH_TYPES,
-                    value=STRETCH_TYPES[1],
-                    label="Kumaş Esnekliği (Likra / Elastan)",
-                )
-                model_worn_in = gr.Dropdown(
-                    choices=SIZES,
-                    value="M",
-                    label="Mankenin Giydiği Beden",
-                )
-                size_in = gr.Dropdown(
-                    choices=SIZES,
-                    value="M",
-                    label="Denemek İstediğin Beden",
-                )
+                    gr.Markdown("#### 🧵 Kıyafet Kategorisi, Kalıp (Fit), Kumaş Esnekliği ve Beden")
+                    with gr.Row():
+                        garment_type_in = gr.Dropdown(
+                            choices=GARMENT_CATEGORIES,
+                            value=GARMENT_CATEGORIES[0],
+                            label="Kıyafet Kategorisi",
+                        )
+                        fit_type_in = gr.Dropdown(
+                            choices=FIT_TYPES,
+                            value=FIT_TYPES[0],
+                            label="Kalıp Tipi (Fit)",
+                        )
+                    with gr.Row():
+                        fabric_stretch_in = gr.Dropdown(
+                            choices=STRETCH_TYPES,
+                            value=STRETCH_TYPES[1],
+                            label="Kumaş Esnekliği (Likra / Elastan)",
+                        )
+                        model_worn_in = gr.Dropdown(
+                            choices=SIZES,
+                            value="M",
+                            label="Mankenin Giydiği Beden",
+                        )
+                        size_in = gr.Dropdown(
+                            choices=SIZES,
+                            value="M",
+                            label="Denemek İstediğin Beden",
+                        )
 
-            use_ai_in = gr.Checkbox(value=True, label="🚀 Hugging Face (yisol/IDM-VTON) / Colab HD AI Render Kullan")
-            colab_url_in = gr.Textbox(
-                placeholder="https://xxxx.gradio.live (Colab T4 GPU adresinizi girin)",
-                label="Colab API URL (AI Render işaretlendiğinde kullanılır)",
-                visible=False,
-            )
+                    use_ai_in = gr.Checkbox(value=True, label="🚀 Hugging Face (yisol/IDM-VTON) / Colab HD AI Render Kullan")
+                    colab_url_in = gr.Textbox(
+                        placeholder="https://xxxx.gradio.live (Colab T4 GPU adresinizi girin)",
+                        label="Colab API URL (boş bırakılırsa Hugging Face kullanılır)",
+                        visible=True,  # HD render varsayılan olarak açık; alan da başlangıçta görünmeli
+                    )
 
-            def toggle_colab_url(is_checked):
-                return gr.update(visible=is_checked)
+                    def toggle_colab_url(is_checked):
+                        return gr.update(visible=is_checked)
 
-            use_ai_in.change(fn=toggle_colab_url, inputs=[use_ai_in], outputs=[colab_url_in])
+                    use_ai_in.change(fn=toggle_colab_url, inputs=[use_ai_in], outputs=[colab_url_in])
 
-            submit_btn = gr.Button("✨ Analiz Et ve Giydir (Ön, Arka, Yan + Isı Haritası)", variant="primary")
+                    submit_btn = gr.Button("✨ Analiz Et ve Giydir (Ön, Arka, Yan + Isı Haritası)", variant="primary")
 
-        with gr.Column(scale=1):
-            gr.Markdown("### 3. Sonuçlar & Kalıp/Esneklik Isı Haritası")
-            _init_vton, _init_heatmap = _varsayilan_sonuclari_getir()
-            out_img = gr.Gallery(
-                value=_init_vton,
-                label="Giydirilmiş Sonuçlar (Ön, Arka, Yan)",
-                columns=3,
-                height=340,
-            )
-            out_heatmap = gr.Gallery(
-                value=_init_heatmap,
-                label="Isı Haritaları (Darlık / Tam Kalıp / Oversize Bolluk & Konfor)",
-                columns=3,
-                height=340,
-            )
-            out_text = gr.Textbox(
-                label="Detaylı Antropometrik & Kalıp Analiz Raporu (Doğrulama & Telemetri Çıktısı)",
-                lines=22,
-            )
+                with gr.Column(scale=1):
+                    gr.Markdown("### 3. Sonuçlar & Kalıp/Esneklik Isı Haritası")
+                    _init_vton, _init_heatmap = _varsayilan_sonuclari_getir()
+                    out_img = gr.Gallery(
+                        value=_init_vton,
+                        label="Giydirilmiş Sonuçlar (Ön, Arka, Yan)",
+                        columns=3,
+                        height=340,
+                    )
+                    out_heatmap = gr.Gallery(
+                        value=_init_heatmap,
+                        label="Isı Haritaları (Darlık / Tam Kalıp / Oversize Bolluk & Konfor)",
+                        columns=3,
+                        height=340,
+                    )
+                    out_text = gr.Textbox(
+                        label="Detaylı Antropometrik & Kalıp Analiz Raporu (Doğrulama & Telemetri Çıktısı)",
+                        lines=22,
+                    )
+
+        with gr.Tab("📊 Doğruluk & Öğrenme (DeFacto)"):
+            build_benchmark_tab(demo)
 
     # Çekmeceden profil seçildiğinde fotoğrafları ve ölçüleri otomatik doldur
     profile_dropdown.change(
@@ -646,5 +653,6 @@ with gr.Blocks(title="VTON 360° Beden, Kalıp & Kumaş Duyarlı Sanal Kabin") a
 
 if __name__ == "__main__":
     share_mode = os.environ.get("GRADIO_SHARE", "False").lower() in ("true", "1", "t")
-    demo.launch(server_name='127.0.0.1', server_port=7860, inbrowser=False, share=share_mode)
+    demo.launch(server_name='127.0.0.1', server_port=7860, inbrowser=False, share=share_mode,
+                theme=gr.themes.Soft(primary_hue="indigo"), css=BENCHMARK_CSS)
 

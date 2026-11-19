@@ -1,0 +1,536 @@
+"""DeFacto ürün kazıyıcı: manken ölçüleri, ürün ölçü tablosu ve yön sınıflandırılmış görseller.
+
+DeFacto ürün sayfası tüm ürün verisini `window.VIEWED_PRODUCT` nesnesinde taşır:
+  - FashionModels[]           → manken boy (m) / göğüs / bel / kalça (cm)
+  - SampleSizeNameResource    → mankenin giydiği beden
+  - ProductDetailSize.ProductDetailSizes[].ProductVariantMatrixMeasurement
+                              → beden başına DÜZ SERİLİ ürün ölçüleri (cm): Önden uzunluk, Göğüs, Bel, Basen...
+  - ProductDetailPictures[]   → görsel adları (CDN: https://dfcdn.defacto.com.tr/7/<ad>, 1500x2250)
+  - "Ürün Bilgileri" listesi  → Kalıp, Ana Kumaş İçeriği, Ürün Grubu, Cinsiyet
+
+Site Akamai bot koruması kullanır; düz HTTP isteği 403 alır. Kazıyıcı gerçek bir Chrome oturumunu
+insan hızında (istek arası gecikme + rastgele sapma) kullanır. Erişim engellenirse koruma aşılmaya
+çalışılmaz: `DeFactoAccessError` fırlatılır ve tarama durur.
+
+Kişisel veri: manken adları kaydedilmez; yalnız ölçüler saklanır. Çıktı klasörü (dataset/defacto/)
+manken fotoğrafları içerdiği için git dışıdır.
+
+Çıktı (ürün başına `dataset/defacto/<urun_index>/`):
+  on.jpg, arka.jpg, yan.jpg, olcu_ref.jpg (Trendyol hattıyla aynı adlar), duz_on.jpg, duz_arka.jpg,
+  ground_truth.json (category, model_gt, garment_gt, size_table, image_routing ve Trendyol uyumlu `olcumler`).
+
+Kullanım:
+  python -m vton.scraper.defacto --category kadin-tisort --limit 20
+  python -m vton.scraper.defacto --url https://www.defacto.com.tr/...-3507746
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional, Tuple
+
+import cv2
+import numpy as np
+import requests
+
+from ..paths import DATASET_DIR
+from .view_classifier import ViewResult, classify_view
+
+BASE_URL = "https://www.defacto.com.tr"
+CDN_URL = "https://dfcdn.defacto.com.tr/7/{name}"
+DEFACTO_DATASET_DIR = DATASET_DIR / "defacto"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+)
+MAX_IMAGE_HEIGHT = 1800
+
+# Uygulamadaki (app.py) seçenek metinleri — benchmark ve motor bu metinlerle çağrılır
+GARMENT_TYPE_BY_ROUTE = {
+    ("upper_body", "top"): "Üst Giyim (Tişört / Gömlek / Kazak / Ceket)",
+    ("lower_body", "pants"): "Alt Giyim - Pantolon / Jean / Eşofman",
+    ("lower_body", "skirt"): "Alt Giyim - Etek / Şort",
+    ("full_body", "dress"): "Elbise / Tulum",
+}
+FIT_TYPE_APP = {
+    "Oversize": "Oversize / Rahat Kalıp",
+    "Regular": "Regular / Standart Kalıp",
+    "Slim": "Slim Fit / Dar Kalıp",
+    "Bodycon": "Skinny / Bodycon (Saran)",
+}
+
+
+class DeFactoAccessError(RuntimeError):
+    """Site erişimi engelledi (WAF / 403). Tarama durdurulmalı; koruma aşılmaya çalışılmaz."""
+
+
+# ---------------------------------------------------------------------------
+# Saf ayrıştırma fonksiyonları (tarayıcı gerektirmez, testlenebilir)
+# ---------------------------------------------------------------------------
+def norm_tr(text: Optional[str]) -> str:
+    """Türkçe büyük/küçük harf ve noktasız ı farkını yok sayan karşılaştırma anahtarı."""
+    s = str(text or "")
+    s = s.replace("İ", "i").replace("I", "i").replace("ı", "i").lower()
+    for a, b in (("ş", "s"), ("ğ", "g"), ("ü", "u"), ("ö", "o"), ("ç", "c"), ("̇", "")):
+        s = s.replace(a, b)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+_MODEL_TEXT_RE = re.compile(
+    r"modelin olculeri\s*(?P<size>.+?)\s*beden\s*-\s*(?P<h>\d+(?:[.,]\d+)?)\s*c?m?\s*-\s*"
+    r"(?P<c>\d{2,3})\s*/\s*(?P<w>\d{2,3})\s*/\s*(?P<hip>\d{2,3})"
+)
+
+
+def parse_model_text(text: Optional[str]) -> Dict[str, object]:
+    """'Modelin Ölçüleri S Beden - 1,77cm - 78/63/90' → beden, boy (cm), göğüs/bel/kalça (cm)."""
+    m = _MODEL_TEXT_RE.search(norm_tr(text))
+    if not m:
+        return {}
+    h = float(m.group("h").replace(",", "."))
+    h = h * 100.0 if h < 3.0 else h  # "1,77cm" aslında metre
+    raw_size = re.sub(r"\s+", " ", (text or "")[m.start("size"): m.end("size")]).strip()
+    return {
+        "worn_size_raw": raw_size or None,
+        "height_cm": round(h, 1),
+        "chest_cm": float(m.group("c")),
+        "waist_cm": float(m.group("w")),
+        "hip_cm": float(m.group("hip")),
+    }
+
+
+def normalize_worn_size(raw: Optional[str]) -> Optional[str]:
+    """DeFacto beden etiketini sistemin XS–XXL etiketine çevirir ('Beden 31 - Boy 32' → bel numarası)."""
+    if not raw:
+        return None
+    from ..category_router import CategoryRouter
+
+    s = str(raw).strip()
+    m = re.search(r"beden\s*(\d{2})", norm_tr(s))
+    return CategoryRouter.normalize_size_label(m.group(1) if m else s)
+
+
+_FIT_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("Bodycon", ("bodycon", "skinny", "super skinny", "tayt", "saran")),
+    ("Slim", ("slim", "fitted", "dar kalip", "carrot")),
+    ("Oversize", ("oversize", "loose", "relax", "wide leg", "wide", "baggy", "mom", "balloon",
+                  "boyfriend", "palazzo", "bol kesim", "genis paca", "rahat kesim")),
+    ("Regular", ("regular", "straight", "standart", "normal kalip", "comfort", "boru paca", "classic")),
+)
+
+
+def parse_fit_type(*candidates: Optional[str]) -> Tuple[str, str]:
+    """Kalıp alanı → ürün adı sırasıyla ilk eşleşen kalıp. (kalıp, kaynak) döner; bulunamazsa Regular/default."""
+    for src_name, text in zip(("kalip", "urun_adi", "aciklama"), candidates):
+        t = norm_tr(text)
+        if not t:
+            continue
+        for fit, keys in _FIT_RULES:
+            if any(k in t for k in keys):
+                return fit, src_name
+    return "Regular", "default"
+
+
+def parse_elastane_pct(composition: Optional[str]) -> float:
+    """'Pamuk 99%,Elastan 1%' → 1.0 (elastan/likra/lycra/spandex toplamı)."""
+    t = norm_tr(composition)
+    vals = re.findall(r"(?:elastan\w*|likra|lycra|spandex)\s*%?\s*(\d+(?:[.,]\d+)?)\s*%?", t)
+    vals += re.findall(r"%\s*(\d+(?:[.,]\d+)?)\s*(?:elastan\w*|likra|lycra|spandex)", t)
+    return float(sum(float(v.replace(",", ".")) for v in vals))
+
+
+def stretch_label(elastane_pct: float) -> str:
+    """Elastan yüzdesi → uygulamanın kumaş esnekliği seçeneği."""
+    if elastane_pct <= 0.0:
+        return "Esnek Değil (%0 Dokuma/Kot)"
+    if elastane_pct <= 3.0:
+        return "Az Esnek (%2-3 Likra/Süprem)"
+    if elastane_pct <= 8.0:
+        return "Orta Esnek (%5-8 Elastan/Triko)"
+    return "Yüksek Esnek (%10+ Likra/Tayt)"
+
+
+_FULL_KEYS = ("elbise", "tulum", "salopet")
+_UPPER_KEYS = ("tisort", "t-shirt", "gomlek", "bluz", "sweatshirt", "kazak", "hirka", "ceket", "mont",
+               "kaban", "yelek", "crop", "atlet", "body", "polo", "trenckot", "hoodie")
+_SKIRT_KEYS = ("etek", "sort", "bermuda")
+_LOWER_KEYS = ("pantolon", "jean", "esofman alti", "esofman", "tayt", "kot", "jogger")
+
+
+def parse_category(*texts: Optional[str]) -> Optional[Tuple[str, str]]:
+    """Kategori yolu / ürün grubu / ürün adı → (canonical_category, sub_category). İlk anlamlı metin kazanır."""
+    for text in texts:
+        t = norm_tr(text)
+        if not t:
+            continue
+        if any(k in t for k in _FULL_KEYS):
+            return "full_body", "dress"
+        if any(k in t for k in _UPPER_KEYS):
+            return "upper_body", "top"
+        if any(k in t for k in _SKIRT_KEYS):
+            return "lower_body", "skirt"
+        if any(k in t for k in _LOWER_KEYS):
+            return "lower_body", "pants"
+    return None
+
+
+_MEASUREMENT_KEYS = (
+    ("length_cm", ("onden uzunluk", "on boy", "boy uzunlugu", "uzunluk")),
+    ("chest_width_cm", ("gogus",)),
+    ("waist_width_cm", ("bel",)),
+    ("hip_width_cm", ("basen", "kalca")),
+)
+
+
+def map_measurements(raw: Dict[str, float]) -> Dict[str, Optional[float]]:
+    """DeFacto ölçü adları → şema anahtarları. 'Arkadan bel yüksekliği' gibi yükseklikler bel sayılmaz."""
+    out: Dict[str, Optional[float]] = {k: None for k, _ in _MEASUREMENT_KEYS}
+    for name, value in raw.items():
+        n = norm_tr(name)
+        if "yukseklig" in n or "kol" in n or "sirt" in n:
+            continue
+        for key, prefixes in _MEASUREMENT_KEYS:
+            if out[key] is None and any(n.startswith(p) for p in prefixes):
+                out[key] = float(value)
+                break
+    return out
+
+
+def parse_info_list(items: Iterable[str]) -> Dict[str, str]:
+    """'Kalıp : Oversıze' satırlarını {norm_anahtar: değer} sözlüğüne çevirir."""
+    info: Dict[str, str] = {}
+    for line in items:
+        if ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        info[norm_tr(key)] = val.strip(" :")
+    return info
+
+
+def demografi_of(gender_text: Optional[str], category_path: str = "") -> str:
+    t = norm_tr(f"{gender_text} {category_path}")
+    if "bebek" in t:
+        return "bebek"
+    if "cocuk" in t or "kiz" in t or "genc" in t:
+        return "cocuk"
+    if "erkek" in t:
+        return "erkek"
+    return "kadin"
+
+
+def build_record(vp: dict, info_items: List[str], url: str) -> Dict[str, object]:
+    """`window.VIEWED_PRODUCT` + 'Ürün Bilgileri' listesinden ground_truth.json kaydı üretir."""
+    info = parse_info_list(info_items)
+    crumbs = [b.get("Name", "") for b in vp.get("Breadcrumbs") or []]
+    category_path = " > ".join(crumbs[1:-1])
+    last_cat = (vp.get("LastCategory") or {}).get("CategoryName", "")
+    cat = parse_category(last_cat, category_path, info.get("urun grubu"), vp.get("ProductName"))
+
+    # Manken: yapılandırılmış alan öncelikli, metin yedek
+    text_model = parse_model_text(vp.get("NewModelText") or next(
+        (i for i in info_items if "modelin" in norm_tr(i)), ""))
+    fm = next((f for f in vp.get("FashionModels") or [] if f.get("Height")), None)
+    sample = (vp.get("SampleSizeNameResource") or {}).get("Value") or text_model.get("worn_size_raw")
+    if fm:
+        h = float(fm["Height"])
+        model_gt = {
+            "height_cm": round(h * 100.0 if h < 3.0 else h, 1),
+            "chest_cm": float(fm.get("Bust") or 0) or None,
+            "waist_cm": float(fm.get("Waist") or 0) or None,
+            "hip_cm": float(fm.get("Hips") or 0) or None,
+        }
+    else:
+        model_gt = {k: text_model.get(k) for k in ("height_cm", "chest_cm", "waist_cm", "hip_cm")}
+    model_gt["worn_size_raw"] = sample
+    model_gt["worn_size"] = normalize_worn_size(sample)
+
+    size_table: Dict[str, Dict[str, float]] = {}
+    for row in (vp.get("ProductDetailSize") or {}).get("ProductDetailSizes") or []:
+        meas = {m["MeasurementName"]: float(m["MeasurementValue"])
+                for m in row.get("ProductVariantMatrixMeasurement") or [] if m.get("MeasurementValue") is not None}
+        if meas:
+            size_table[str(row.get("ProductVariantSizeName"))] = meas
+
+    composition = vp.get("CompositionDescription") or info.get("ana kumas icerigi", "")
+    elastane = parse_elastane_pct(composition)
+    fit, fit_src = parse_fit_type(info.get("kalip"), vp.get("ProductName"), vp.get("ProductVariantLongDescription"))
+    worn_row = size_table.get(str(sample)) if sample else None
+    garment_gt = dict(map_measurements(worn_row or {}))
+    garment_gt.update({
+        "fit_type": fit,
+        "fit_type_raw": info.get("kalip"),
+        "fit_source": fit_src,
+        "elastane_pct": elastane,
+        "composition": composition,
+        "measured_size_raw": sample if worn_row else None,
+    })
+
+    gender_text = vp.get("ProductGender") or info.get("cinsiyet", "")
+    canonical, sub = cat if cat else (None, None)
+    return {
+        "source": "defacto",
+        "url": url,
+        "product_id": vp.get("ProductVariantIndex"),
+        "product_code": vp.get("ProductMainCode"),
+        "product_name": vp.get("ProductName"),
+        "scraped_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "category": canonical,
+        "sub_category": sub,
+        "category_path": category_path,
+        "garment_type": GARMENT_TYPE_BY_ROUTE.get((canonical, sub)),
+        "gender": "Erkek" if norm_tr(gender_text).startswith("erkek") else "Kadın",
+        "demografi": demografi_of(gender_text, category_path),
+        "model_gt": model_gt,
+        "garment_gt": garment_gt,
+        "fit_type_app": FIT_TYPE_APP[fit],
+        "fabric_stretch_app": stretch_label(elastane),
+        "size_table": size_table,
+        "pictures": [
+            {"name": p.get("ProductPictureName"), "order": p.get("ProductPictureOrder"),
+             "site_perspective": p.get("PerspectiveName")}
+            for p in vp.get("ProductDetailPictures") or [] if p.get("ProductPictureName")
+        ],
+        # TrendyolOtonomScraper.extract_measurements ile aynı anahtarlar (motor/kalibrasyon uyumu)
+        "olcumler": {k: v for k, v in {
+            "manken_boy": model_gt.get("height_cm"),
+            "manken_gogus": model_gt.get("chest_cm"),
+            "manken_bel": model_gt.get("waist_cm"),
+            "manken_kalca": model_gt.get("hip_cm"),
+            "urun_on_boy": garment_gt.get("length_cm"),
+        }.items() if v},
+    }
+
+
+def select_views(results: List[Tuple[int, ViewResult]]) -> Dict[str, int]:
+    """Sınıflandırılmış görseller → dosya adı başına en iyi görselin indeksi (Trendyol hattı adlandırması)."""
+    best: Dict[str, Tuple[float, int]] = {}
+    flats: List[int] = []
+    for idx, vr in results:
+        if vr.view == "flat_lay":
+            flats.append(idx)
+            continue
+        if vr.view == "detail":
+            continue
+        name = {"front": "on", "back": "arka", "side": "yan"}[vr.view]
+        if name not in best or vr.score > best[name][0]:
+            best[name] = (vr.score, idx)
+        if vr.view == "front" and vr.full_body and ("olcu_ref" not in best or vr.score > best["olcu_ref"][0]):
+            best["olcu_ref"] = (vr.score, idx)
+    chosen = {k: v[1] for k, v in best.items()}
+    for name, idx in zip(("duz_on", "duz_arka"), flats):
+        chosen[name] = idx
+    return chosen
+
+
+# ---------------------------------------------------------------------------
+# Kazıyıcı
+# ---------------------------------------------------------------------------
+@dataclass
+class DeFactoScraper:
+    headless: bool = True
+    min_delay_s: float = 4.0
+    jitter_s: float = 3.0
+    out_root: Path = DEFACTO_DATASET_DIR
+    _driver: object = field(default=None, init=False, repr=False)
+    _http: requests.Session = field(default_factory=requests.Session, init=False, repr=False)
+    _last_request: float = field(default=0.0, init=False, repr=False)
+
+    # --- yaşam döngüsü ---
+    def __enter__(self) -> "DeFactoScraper":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.kapat()
+
+    @property
+    def driver(self):
+        if self._driver is None:
+            from selenium import webdriver
+            from selenium.webdriver.chrome.options import Options
+
+            from .trendyol import _yerel_chromedriver_servisi
+
+            opts = Options()
+            if self.headless:
+                opts.add_argument("--headless=new")
+            for arg in ("--window-size=1366,2000", "--lang=tr-TR", "--no-sandbox", "--disable-dev-shm-usage"):
+                opts.add_argument(arg)
+            servis = _yerel_chromedriver_servisi()
+            self._driver = webdriver.Chrome(options=opts, service=servis) if servis else webdriver.Chrome(options=opts)
+            self._driver.set_page_load_timeout(60)
+        return self._driver
+
+    def kapat(self) -> None:
+        if self._driver is not None:
+            try:
+                self._driver.quit()
+            finally:
+                self._driver = None
+
+    # --- sayfa erişimi (hız sınırlı) ---
+    def _throttle(self) -> None:
+        wait = self.min_delay_s + random.uniform(0.0, self.jitter_s) - (time.monotonic() - self._last_request)
+        if wait > 0:
+            time.sleep(wait)
+        self._last_request = time.monotonic()
+
+    def _open(self, url: str, ready_js: str) -> None:
+        """Sayfayı açar; `ready_js` doğru dönene kadar bekler. Engellenirse bir kez geri çekilip tekrar dener."""
+        for attempt in range(2):
+            self._throttle()
+            self.driver.get(url)
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if "access denied" in (self.driver.title or "").lower():
+                    break
+                if self.driver.execute_script(f"return !!({ready_js});"):
+                    return
+                time.sleep(0.5)
+            if attempt == 0:
+                time.sleep(self.min_delay_s * 4)
+        raise DeFactoAccessError(f"Sayfa yüklenemedi veya erişim engellendi: {url}")
+
+    def collect_product_urls(self, category_slug: str, limit: int = 20, max_pages: int = 5) -> List[str]:
+        """Kategori listesinden ürün URL'leri (ör. 'kadin-tisort'). Sayfalama `?page=N`."""
+        urls: List[str] = []
+        for page in range(1, max_pages + 1):
+            suffix = f"?page={page}" if page > 1 else ""
+            self._open(f"{BASE_URL}/{category_slug.strip('/')}{suffix}", "document.querySelector('a[href]')")
+            found = re.findall(r'href="(/[a-z0-9\-]+-\d{6,})"', self.driver.page_source)
+            new = [BASE_URL + u for u in dict.fromkeys(found) if BASE_URL + u not in urls]
+            if not new:
+                break
+            urls.extend(new)
+            if len(urls) >= limit:
+                break
+        return urls[:limit]
+
+    def fetch_product(self, url: str) -> Dict[str, object]:
+        self._open(url, "window.VIEWED_PRODUCT")
+        vp = self.driver.execute_script("return window.VIEWED_PRODUCT;")
+        info = self.driver.execute_script(
+            "return Array.from(document.querySelectorAll('#section__productinfo li')).map(e => e.textContent.trim());"
+        ) or []
+        return build_record(vp, info, url)
+
+    def gorsel_indir(self, img_url: str) -> Optional[np.ndarray]:
+        """CDN görselini indirir (CDN düz HTTP'ye açık); en fazla MAX_IMAGE_HEIGHT yüksekliğe küçültür."""
+        for attempt in range(3):
+            try:
+                r = self._http.get(img_url, headers={"User-Agent": USER_AGENT}, timeout=20)
+                if r.status_code == 200:
+                    img = cv2.imdecode(np.frombuffer(r.content, np.uint8), cv2.IMREAD_COLOR)
+                    if img is None:
+                        return None
+                    h, w = img.shape[:2]
+                    if h > MAX_IMAGE_HEIGHT:
+                        s = MAX_IMAGE_HEIGHT / h
+                        img = cv2.resize(img, (round(w * s), MAX_IMAGE_HEIGHT), interpolation=cv2.INTER_AREA)
+                    return img
+                if r.status_code in (403, 429):
+                    time.sleep(self.min_delay_s * (attempt + 2))
+            except requests.RequestException:
+                time.sleep(1.0 + attempt)
+        return None
+
+    # --- Trendyol uyumlu arayüz ---
+    def scrape(self, url: str):
+        """TrendyolOtonomScraper.scrape ile aynı dönüş: (olcumler, urun_gorselleri, beden_tablosu, demografi).
+        DeFacto beden tablosu VÜCUT aralığı değil ürün ölçüsüdür; bu yüzden beden_tablosu None döner
+        (ürün ölçüleri `fetch_product(...)['size_table']` içindedir)."""
+        rec = self.fetch_product(url)
+        images = [CDN_URL.format(name=p["name"]) for p in rec["pictures"]]
+        return rec["olcumler"], images, None, rec["demografi"]
+
+    # --- veri seti ---
+    def save_product(self, url: str, overwrite: bool = False) -> Optional[Path]:
+        """Ürünü kazır, görselleri sınıflandırır ve `<out_root>/<urun_index>/` altına yazar."""
+        rec = self.fetch_product(url)
+        if rec["category"] is None:
+            print(f"[DeFacto] Kategori çözülemedi, atlandı: {url}")
+            return None
+        out_dir = Path(self.out_root) / str(rec["product_id"])
+        if (out_dir / "ground_truth.json").exists() and not overwrite:
+            print(f"[DeFacto] Zaten var, atlandı: {out_dir.name}")
+            return out_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        imgs: List[Optional[np.ndarray]] = []
+        routing, classified = [], []
+        for i, pic in enumerate(rec["pictures"]):
+            img_url = CDN_URL.format(name=pic["name"])
+            img = self.gorsel_indir(img_url)
+            imgs.append(img)
+            entry = {"url": img_url, "site_perspective": pic["site_perspective"]}
+            if img is not None:
+                vr = classify_view(img)
+                classified.append((i, vr))
+                entry.update(vr.to_dict())
+            routing.append(entry)
+            time.sleep(0.3 + random.uniform(0.0, 0.4))
+
+        chosen = select_views(classified)
+        images: Dict[str, str] = {}
+        for name, idx in chosen.items():
+            cv2.imwrite(str(out_dir / f"{name}.jpg"), imgs[idx], [cv2.IMWRITE_JPEG_QUALITY, 94])
+            images[name] = f"{name}.jpg"
+            routing[idx]["saved_as"] = f"{name}.jpg"
+        rec["images"] = images
+        rec["image_routing"] = routing
+        (out_dir / "ground_truth.json").write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+        mg = rec["model_gt"]
+        print(f"[DeFacto] {out_dir.name}: {rec['category']}/{rec['garment_gt']['fit_type']} | "
+              f"manken {mg.get('height_cm')}cm {mg.get('chest_cm')}/{mg.get('waist_cm')}/{mg.get('hip_cm')} "
+              f"beden={mg.get('worn_size_raw')} | görseller={sorted(images)}")
+        return out_dir
+
+    def build_dataset(self, urls: Iterable[str], overwrite: bool = False) -> List[Path]:
+        saved: List[Path] = []
+        for url in urls:
+            try:
+                p = self.save_product(url, overwrite=overwrite)
+                if p is not None:
+                    saved.append(p)
+            except DeFactoAccessError as e:
+                print(f"[DeFacto] ERİŞİM ENGELLENDİ — tarama durduruldu: {e}")
+                break
+            except Exception as e:  # tek ürünün bozuk verisi taramayı durdurmaz
+                print(f"[DeFacto] Ürün atlandı ({type(e).__name__}: {e}): {url}")
+        return saved
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(description="DeFacto ürün + manken ölçüsü veri seti kazıyıcı")
+    ap.add_argument("--url", action="append", default=[], help="Ürün URL'si (birden çok verilebilir)")
+    ap.add_argument("--category", action="append", default=[], help="Kategori yolu, ör. kadin-tisort")
+    ap.add_argument("--limit", type=int, default=20, help="Kategori başına en fazla ürün")
+    ap.add_argument("--out", type=Path, default=DEFACTO_DATASET_DIR)
+    ap.add_argument("--delay", type=float, default=4.0, help="Sayfa istekleri arası en az bekleme (sn)")
+    ap.add_argument("--visible", action="store_true", help="Görünür Chrome penceresi kullan")
+    ap.add_argument("--overwrite", action="store_true")
+    args = ap.parse_args(argv)
+    if not args.url and not args.category:
+        ap.error("--url veya --category gerekli")
+
+    with DeFactoScraper(headless=not args.visible, min_delay_s=args.delay, out_root=args.out) as s:
+        urls = list(args.url)
+        for cat in args.category:
+            try:
+                urls += s.collect_product_urls(cat, limit=args.limit)
+            except DeFactoAccessError as e:
+                print(f"[DeFacto] Kategori okunamadı: {e}")
+        saved = s.build_dataset(dict.fromkeys(urls), overwrite=args.overwrite)
+    print(f"[DeFacto] {len(saved)} ürün kaydedildi → {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

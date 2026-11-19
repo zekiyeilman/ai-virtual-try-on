@@ -51,3 +51,6 @@ generate_tubitak_docx.py
 !.claude/skills/
 .claude/skills/*
 !.claude/skills/vton-beden-testi/
+
+# Kazınan e-ticaret veri setleri (manken fotoğrafları + ölçüleri: kişisel veri / telif)
+dataset/defacto/

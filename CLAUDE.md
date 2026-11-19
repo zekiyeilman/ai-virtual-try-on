@@ -53,7 +53,7 @@ Sistem 6 ana katmandan oluşur:
 4. **Scraper Dayanıklılığı ve Çoklu Platform Desteği**:
    - Şu an Trendyol kazıyıcı (`vton/scraper/trendyol.py`) aktif. Zara, H&M, Mavi gibi diğer e-ticaret siteleri için esnek adaptörler veya beden tablosu parser'ları genişletilebilir.
 5. **Birim Testleri ve Nicel Metrik Raporlayıcı (SSIM / FID / MAE)**:
-   - Akademik tez ve TÜBİTAK 2209-A raporu için farklı beden/kalıp kombinasyonlarında otomatik SSIM, FID ve metrik kalibrasyon sapması (MAE/RMSE) tablosu üreten bir değerlendirme betiği (`vton/evaluation.py`) eklenebilir.
+   - **Var:** `evaluate_benchmark.py` + `vton/evaluation.py` (DeFacto ground truth'una karşı vücut ölçeği MAE/RMSE/±%5, kalıp bolluğu kalıntısı, ısı haritası öz-tutarlılığı). Eksik: görüntü kalitesi metrikleri (SSIM/FID).
 
 ---
 
@@ -62,7 +62,7 @@ Sistem 6 ana katmandan oluşur:
 > Projeyi baştan analiz ETMEYİN. Tam mühendislik analizi, üç ana şikayetin (beden farkı yok / ısı haritası yanlış / alt giyim bozuk) kök nedenleri, ölçülmüş sonuçlar, lisans uyarıları ve ticari yol haritası **[`docs/ANALIZ_VE_YOL_HARITASI.md`](docs/ANALIZ_VE_YOL_HARITASI.md)** içindedir. Önce onu okuyun.
 
 - **Çözüldü (2026-11-19):** fiziksel doymayan beden ölçekleme (yerel + HD `_retarget_hd_to_size`), gerçek vücut tabanlı ısı haritası, alt giyim bacak metrikleri, "standart"→slim sınıflama hatası (`"dar kal"` kontrolü).
-- **Açık işler (öncelik sırası):** (1) `inference_api.py` 768×1024 en-boy bozulması; (2) alt giyim/elbise için ticari lisanslı HD model (IDM-VTON CC BY-NC-SA + yalnız üst giyim); (3) `mask_generator.py` ~2112 sütun döngüsü + dosyayı bölme; (4) `vton/evaluation.py`.
+- **Açık işler (öncelik sırası):** (1) `inference_api.py` 768×1024 en-boy bozulması; (2) alt giyim/elbise için ticari lisanslı HD model (IDM-VTON CC BY-NC-SA + yalnız üst giyim); (3) `mask_generator.py` ~2112 sütun döngüsü + dosyayı bölme; (4) benchmark sonuçlarına göre `get_fit_ease_spec` bolluklarını ayarlama (`out/benchmark/fit_offset_suggestions.csv`).
 - **Hızlı doğrulama:** `pytest tests -q` ve `python scripts/size_sweep.py --preset upper|lower --user u1|u2` (çıktı `out/size_sweep/`, git dışı).
 - **Dikkat:** Kalıp metni kontrollerinde asla yalın `"dar"` aramayın ("stan**dar**t" eşleşir).
 - Değişiklik öncesi dosya yedekleri: `out/backup_pre_2026-11-19/` (git dışı).
@@ -118,6 +118,9 @@ Bu dosyalar görevini eksiksiz yapmaktadır. **Özel bir hata veya yeni bir öze
 | [`vton/calibration.py`](vton/calibration.py) | Kafatası biyometrisi (IPD + yüz uzunluğu) ve RandomForest derinlik kalibrasyonu yardımcısıdır. Kararlıdır. |
 | [`vton/extractor.py`](vton/extractor.py) & [`vton/renderer.py`](vton/renderer.py) | Hafif yardımcı sarmalayıcılardır (asıl iş `segmentation.py` ve `inference_api.py` içindedir). |
 | [`vton/scraper/trendyol.py`](vton/scraper/trendyol.py), [`vton/scraper/pipeline.py`](vton/scraper/pipeline.py), [`vton/scraper/calibration.py`](vton/scraper/calibration.py) | Selenium tabanlı Trendyol veri kazıma hattıdır. Yalnızca scraper ile ilgili bir talep olduğunda incelenmelidir. |
+| [`vton/scraper/defacto.py`](vton/scraper/defacto.py), [`vton/scraper/view_classifier.py`](vton/scraper/view_classifier.py) | DeFacto kazıyıcı (`window.VIEWED_PRODUCT`: manken ölçüsü, beden başına düz ürün ölçüsü, kalıp, elastan) → `dataset/defacto/<id>/` (git dışı, kişisel veri). Akamai engellerse durur, aşmaya çalışmaz. Görsel yön sınıflandırıcı: MediaPipe + kenar σ<15 flat-lay. |
+| [`vton/evaluation.py`](vton/evaluation.py), [`evaluate_benchmark.py`](evaluate_benchmark.py) | Yalnız CPU benchmark: kör IPD kalibrasyonu → SegFormer silüet → ANSUR tersi vs manken ölçüsü; `compute_size_chart_comparison` vs ürün ölçü tablosu; `FitHeatmapNode._zones` öz-tutarlılık. Çıktı `out/benchmark/`. |
+| [`vton/fit_learning.py`](vton/fit_learning.py), [`vton/ui_benchmark.py`](vton/ui_benchmark.py) | ML düzeltme modeli (fizik tahmini + öğrenilmiş kalıntı; ürün bazlı GroupKFold CV) ve Gradio *Doğruluk & Öğrenme* sekmesi. Model: `out/models/garment_correction.joblib` (henüz motora bağlı değil). |
 
 ---
 
@@ -133,4 +136,5 @@ Bu dosyalar görevini eksiksiz yapmaktadır. **Özel bir hata veya yeni bir öze
 
 1. **Modeller Tekil (Singleton) Yüklenmeli**: SegFormer ve MediaPipe modellerini asla fonksiyon içinde tekrar yüklemeyin; her zaman `from vton.category_router import get_global_models` üzerinden `get_global_models()` singleton yapısını kullanın.
 2. **Piksel Döngüsü Yasak**: Görüntü işlemede Python `for` döngüsüyle piksel gezmeyin; `np.where`, `cv2.remap`, `cv2.distanceTransform`, `cv2.morphologyEx` ve yayınlama (broadcasting) kullanın.
-3. **Dosya Yolları**: Göreli `"goruntu/..."` yerine her zaman `from vton.paths import goruntu` fonksiyonunu kullanın. Dosya adlarında Türkçe karakter (`Ö`, `ş`, `ı` vb.) kullanmayın (Windows OpenCV `cv2.imread` uyumluluğu için yalnızca `on`, `arka`, `yan` anahtarlarını kullanın).
+3. **Gradio 6 tuzağı**: Ana `gr.Tabs` sekmesinin içine iç içe `gr.Tabs` veya veri yüklü `gr.Dataframe`/`gr.ScatterPlot` koymayın — sekme açılınca tarayıcı kilitleniyor (2026-11-19'da yeniden üretildi). Tablo için `gr.HTML`, grafik için `gr.Plot` (matplotlib), alt bölüm için `gr.Accordion` kullanın. Tema/CSS `demo.launch(theme=..., css=...)` ile verilir.
+4. **Dosya Yolları**: Göreli `"goruntu/..."` yerine her zaman `from vton.paths import goruntu` fonksiyonunu kullanın. Dosya adlarında Türkçe karakter (`Ö`, `ş`, `ı` vb.) kullanmayın (Windows OpenCV `cv2.imread` uyumluluğu için yalnızca `on`, `arka`, `yan` anahtarlarını kullanın).
