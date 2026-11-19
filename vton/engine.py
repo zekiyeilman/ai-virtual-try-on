@@ -704,12 +704,13 @@ class VTONEngine:
             f"• Kategori & Rota   : {garment_type} -> {route.key} ({route.canonical_category}/{route.sub_category})",
             f"• Demografi & Kalıp : {gender} | Boy: {u_h:.0f}cm | Kalıp: {fit_type} | Kumaş: {fabric_stretch}",
             f"• Piksel Kalibrasyon: 1 px = {user_cm_per_pixel:.4f} cm ({1.0/max(user_cm_per_pixel, 1e-4):.2f} px/cm) | Yön: {d_inputs.get('orientation', 'front').upper()}",
+            f"• Kıyafet Ölçü Kaynağı: {self._dims_source_text(scale_spec)}",
             "",
             "--- [1] BÖLGESEL GERÇEK ÖLÇÜ & 3D->2D UYUM TABLOSU (ANSUR II) ---",
             f"  • GÖĞÜS : Kullanıcı 3D={u_chest:>5.1f}cm (2D:{b_chest_2d:>4.1f}cm / {b_chest_px:>3d}px) | Kıyafet 3D={g_chest_3d:>5.1f}cm (2D:{g_chest_2d:>4.1f}cm / {g_chest_px:>3d}px) | Fark: {g_chest_3d-u_chest:+5.1f}cm ({g_chest_px-b_chest_px:+3d}px) -> {_zone_status(g_chest_3d, u_chest)}",
             f"  • BEL   : Kullanıcı 3D={u_waist:>5.1f}cm (2D:{b_waist_2d:>4.1f}cm / {b_waist_px:>3d}px) | Kıyafet 3D={g_waist_3d:>5.1f}cm (2D:{g_waist_2d:>4.1f}cm / {g_waist_px:>3d}px) | Fark: {g_waist_3d-u_waist:+5.1f}cm ({g_waist_px-b_waist_px:+3d}px) -> {_zone_status(g_waist_3d, u_waist)}",
             f"  • BASEN : Kullanıcı 3D={u_hips:>5.1f}cm (2D:{b_hips_2d:>4.1f}cm / {b_hips_px:>3d}px) | Kıyafet 3D={g_hips_3d:>5.1f}cm (2D:{g_hips_2d:>4.1f}cm / {g_hips_px:>3d}px) | Fark: {g_hips_3d-u_hips:+5.1f}cm ({g_hips_px-b_hips_px:+3d}px) -> {_zone_status(g_hips_3d, u_hips)}",
-            f"  • BOY   : Ürün Boyu={self.last_garment_length_cm:.1f}cm ({scale_spec.target_height_px}px) | Yerçekimi Dökümü=+{scale_spec.gravity_drop_px:.1f}px (+{scale_spec.gravity_drop_px*user_cm_per_pixel:.1f}cm)",
+            f"  • BOY   : Ürün Boyu={float(em.get('garment_length_cm', self.last_garment_length_cm)):.1f}cm ({scale_spec.target_height_px}px) | Yerçekimi Dökümü=+{scale_spec.gravity_drop_px:.1f}px (+{scale_spec.gravity_drop_px*user_cm_per_pixel:.1f}cm)",
             "",
             "--- [2] XS – XXL TAM BEDEN SKALASI FARK KONTROLÜ ---",
             *size_lines,
@@ -731,6 +732,14 @@ class VTONEngine:
         ]
         return "\n".join(lines)
 
+    def _dims_source_text(self, scale_spec) -> str:
+        resolver = getattr(self.router, "garment_dims_resolver", None)
+        if resolver is None or not resolver.active:
+            return "fizik tahmini (beden referans vücudu + kalıp bolluğu)"
+        names = {"chest_3d": "göğüs", "waist_3d": "bel", "hips_3d": "basen", "length_cm": "boy"}
+        used = ", ".join(f"{names[k]}={v}" for k, v in (getattr(scale_spec, "dims_source", {}) or {}).items())
+        return f"{resolver.describe()} | Bu beden: {used or 'fizik'}"
+
     def run(
         self,
         user_image_path: str,
@@ -746,7 +755,15 @@ class VTONEngine:
         fit_type: str = "Oversize / Rahat Kalıp",
         fabric_stretch: str = "Az Esnek (%2-3 Likra/Süprem)",
         gender: str = "Kadın",
+        product_record: Optional[Dict] = None,
+        use_ml_correction: bool = True,
     ) -> str:
+        """product_record: kazınan ürünün kaydı (DeFacto `size_table` içerir) → seçilen bedenin gerçek ölçüleri kullanılır.
+        use_ml_correction: tabloda olmayan ölçüler için DeFacto verisiyle eğitilmiş ML düzeltmesi (model dosyası varsa)."""
+        from .garment_dims import GarmentDimsResolver
+
+        resolver = GarmentDimsResolver(product_record, use_ml=use_ml_correction)
+        self.router.garment_dims_resolver = resolver if resolver.active else None
         print(
             f"\n--- [VTON] GİYDİRME BAŞLIYOR: {user_image_path} "
             f"(Beden: {desired_size} | Kalıp: {fit_type} | Kategori: {garment_type}) ---"

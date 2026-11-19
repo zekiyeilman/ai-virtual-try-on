@@ -205,7 +205,66 @@ def _detect_garment_metadata_from_url(url: str):
 
 
 def linkten_veri_cek(url):
+    """Bağlantının sitesine göre kazıyıcı seçer. Son çıktı: ürün kaydı (gr.State) — DeFacto'da beden ölçü tablosu içerir."""
     url = (url or "").strip().strip("'\"")
+    low = url.lower()
+    if "defacto.com.tr" in low:
+        return _defacto_veri_cek(url)
+    if "trendyol" in low:
+        return (*_trendyol_veri_cek(url), None)
+    return (None, "❌ Desteklenen siteler: **Trendyol** ve **DeFacto**. Lütfen bir ürün linki yapıştırın.",
+            "M", gr.update(), [], gr.update(), gr.update(), gr.update(), None)
+
+
+def _defacto_veri_cek(url):
+    from vton.scraper.defacto import DeFactoAccessError, defacto_otonom_boru_hatti
+
+    bos = (None, "", "M", gr.update(), [], gr.update(), gr.update(), gr.update(), None)
+    try:
+        sonuc = defacto_otonom_boru_hatti(url)
+    except DeFactoAccessError as e:
+        return (None, f"⛔ DeFacto erişimi engelledi, biraz sonra tekrar deneyin. ({e})", *bos[2:])
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return (None, f"❌ DeFacto ürünü okunamadı: {e}", *bos[2:])
+    if not sonuc:
+        return (None, "❌ DeFacto ürün görselleri indirilemedi.", *bos[2:])
+
+    rec = sonuc["product_record"]
+    mg, gg = rec["model_gt"], rec["garment_gt"]
+    worn = mg.get("worn_size") or "M"
+    garment_img = None
+    if sonuc.get("on_image_path") and os.path.exists(sonuc["on_image_path"]):
+        garment_img = cv2.cvtColor(cv2.imread(sonuc["on_image_path"]), cv2.COLOR_BGR2RGB)
+
+    info_md = (
+        f"### 🛍️ DeFacto · {rec.get('product_name')}\n"
+        f"- **Kategori:** `{rec.get('garment_type')}`\n"
+        f"- **Kalıp:** `{rec.get('fit_type_app')}` (sitede: {gg.get('fit_type_raw') or '—'})\n"
+        f"- **Kumaş:** {gg.get('composition') or '—'} → `{rec.get('fabric_stretch_app')}`\n"
+        f"- **Manken:** {mg.get('height_cm')} cm · göğüs/bel/kalça {mg.get('chest_cm')}/{mg.get('waist_cm')}/{mg.get('hip_cm')} · "
+        f"giydiği beden **{mg.get('worn_size_raw') or 'belirtilmemiş'}** → `{worn}`\n\n"
+    )
+    table = rec.get("size_table") or {}
+    if table:
+        cols = list(dict.fromkeys(k for row in table.values() for k in row))
+        info_md += ("**Ürün ölçü tablosu (cm, düz serili)** — giydirmede seçilen bedenin bu gerçek ölçüleri kullanılır:\n\n"
+                    "| Beden | " + " | ".join(cols) + " |\n|" + "---|" * (len(cols) + 1) + "\n")
+        for size, row in table.items():
+            info_md += f"| {size} | " + " | ".join(f"{row[c]:g}" if c in row else "—" for c in cols) + " |\n"
+    else:
+        info_md += "Bu ürün için ölçü tablosu yok; ölçüler ML düzeltmeli tahminle hesaplanacak.\n"
+
+    galeri = [(sonuc[k], lbl) for k, lbl in (("ref_image_path", "Manken (ölçüm referansı)"), ("on_image_path", "Ön"),
+                                            ("arka_image_path", "Arka"), ("yan_image_path", "Yan"))
+              if sonuc.get(k) and os.path.exists(sonuc[k])]
+    return (garment_img, info_md, worn, gr.update(value=worn), galeri,
+            gr.update(value=rec.get("garment_type") or GARMENT_CATEGORIES[0]),
+            gr.update(value=rec.get("fit_type_app")), gr.update(value=rec.get("fabric_stretch_app")), rec)
+
+
+def _trendyol_veri_cek(url):
     if not url or "trendyol" not in url:
         return (
             None,
@@ -334,6 +393,8 @@ def islem_baslat(
     desired_size,
     use_ai,
     colab_url,
+    product_record=None,
+    use_ml_correction=True,
     progress=gr.Progress(track_tqdm=True),
 ):
     user_measurements = {
@@ -365,6 +426,9 @@ def islem_baslat(
                     is_custom_upload = True
         else:
             is_custom_upload = True
+
+    if is_custom_upload:
+        product_record = None  # elle yüklenen kıyafet kazınan ürün değildir; onun ölçü tablosu uygulanmaz
 
     front_g = custom_g_path if (custom_g_path and os.path.exists(custom_g_path)) else goruntu("on.jpg")
     if is_custom_upload and custom_g_path and os.path.exists(custom_g_path):
@@ -418,6 +482,8 @@ def islem_baslat(
                 fit_type=fit_type,
                 fabric_stretch=fabric_stretch,
                 gender=gender or "Kadın",
+                product_record=product_record,
+                use_ml_correction=bool(use_ml_correction),
             )
             mesajlar.append(f"[{label} Duruş]:\n" + mesaj)
 
@@ -484,9 +550,10 @@ with gr.Blocks(title="VTON 360° Beden, Kalıp & Kumaş Duyarlı Sanal Kabin") a
                     gr.Markdown("### 1. Ürün & Kalıp Ekosistemi")
                     url_in = gr.Textbox(
                         value="https://www.trendyol-milla.com/trendyolmilla/antrasit-100-pamuk-oversize-genis-kalip-baskili-orme-t-shirt-twoss25ts00148-p-896485014",
-                        placeholder="Trendyol Ürün Linki Yapıştırın (Tişört, Pantolon, Etek, Elbise, Gömlek...)",
-                        label="Ürün Linki",
+                        placeholder="Trendyol veya DeFacto ürün linki yapıştırın (Tişört, Pantolon, Etek, Elbise...)",
+                        label="Ürün Linki (Trendyol / DeFacto)",
                     )
+                    product_state = gr.State(None)  # kazınan ürün kaydı (DeFacto: beden ölçü tablosu)
                     fetch_btn = gr.Button("🔗 Linkten Veri, Kalıp ve Beden Tablosu Çek", variant="secondary")
 
                     scraper_info = gr.Markdown("Manken, Kalıp ve Beden Tablosu Verileri Burada Gösterilecek...")
@@ -556,6 +623,10 @@ with gr.Blocks(title="VTON 360° Beden, Kalıp & Kumaş Duyarlı Sanal Kabin") a
                             label="Denemek İstediğin Beden",
                         )
 
+                    use_ml_in = gr.Checkbox(
+                        value=True,
+                        label="🧠 Akıllı kıyafet ölçüsü: ürün ölçü tablosu (DeFacto) varsa onu, yoksa ML düzeltmeli tahmini kullan",
+                    )
                     use_ai_in = gr.Checkbox(value=True, label="🚀 Hugging Face (yisol/IDM-VTON) / Colab HD AI Render Kullan")
                     colab_url_in = gr.Textbox(
                         placeholder="https://xxxx.gradio.live (Colab T4 GPU adresinizi girin)",
@@ -625,6 +696,7 @@ with gr.Blocks(title="VTON 360° Beden, Kalıp & Kumaş Duyarlı Sanal Kabin") a
             garment_type_in,
             fit_type_in,
             fabric_stretch_in,
+            product_state,
         ],
     )
 
@@ -647,6 +719,8 @@ with gr.Blocks(title="VTON 360° Beden, Kalıp & Kumaş Duyarlı Sanal Kabin") a
             size_in,
             use_ai_in,
             colab_url_in,
+            product_state,
+            use_ml_in,
         ],
         outputs=[out_img, out_heatmap, out_text],
     )

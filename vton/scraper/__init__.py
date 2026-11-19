@@ -6,6 +6,7 @@ _LAZY = {
     "TrendyolOtonomScraper": "vton.scraper.trendyol",
     "MediaPipeAdaptiveCalibrator": "vton.scraper.calibration",
     "DeFactoScraper": "vton.scraper.defacto",
+    "defacto_otonom_boru_hatti": "vton.scraper.defacto",
     "classify_view": "vton.scraper.view_classifier",
 }
 

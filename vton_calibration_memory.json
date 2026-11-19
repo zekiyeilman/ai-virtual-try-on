@@ -1,12 +1,12 @@
 {
-    "kalibrasyon_stratejisi": "[OK] Ground Truth (Manken Boyu: 165.0 cm) -> Piksel Kilitli",
-    "cm_per_pixel": 0.08593,
-    "hesaplanan_omuz_cm": 40.41,
+    "kalibrasyon_stratejisi": "[OK] Ground Truth (Manken Boyu: 178.0 cm) -> Piksel Kilitli",
+    "cm_per_pixel": 0.11062,
+    "hesaplanan_omuz_cm": 33.0,
     "kazilan_gercek_olculer": {
-        "manken_boy": 165.0,
-        "manken_gogus": 80.0,
-        "manken_bel": 68.0,
-        "manken_kalca": 88.0,
-        "urun_on_boy": 66.0
+        "manken_boy": 178.0,
+        "manken_gogus": 89.0,
+        "manken_bel": 63.0,
+        "manken_kalca": 92.0,
+        "urun_on_boy": 105.5
     }
 }

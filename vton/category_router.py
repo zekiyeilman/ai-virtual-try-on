@@ -118,6 +118,8 @@ class AsymmetricScaleSpec:
     size_modifier_cm: float = 0.0
     extra_metrics: Dict[str, float] = field(default_factory=dict)
     fit_type: str = ""
+    # Kıyafet ölçüsü anahtarı → kaynak ("ürün ölçü tablosu (S)", "ML düzeltme"); boşsa saf fizik
+    dims_source: Dict[str, str] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -504,6 +506,16 @@ class CategoryRouter:
 
     def __init__(self, gender: str = "Kadın") -> None:
         self.ansur = Ansur3DTo2DConverter(gender=gender)
+        # Opsiyonel: vton.garment_dims.GarmentDimsResolver — fizik tahminini ürün tablosu / ML ile değiştirir.
+        # None iken davranış saf fiziktir (benchmark bu modda ölçer).
+        self.garment_dims_resolver = None
+
+    def _resolve_garment_dims(self, route, fit_type, fabric_stretch, gender, size, size_step,
+                              chest_3d, waist_3d, hips_3d, length_cm):
+        physics = {"chest_3d": chest_3d, "waist_3d": waist_3d, "hips_3d": hips_3d, "length_cm": length_cm}
+        if self.garment_dims_resolver is None:
+            return physics, {}
+        return self.garment_dims_resolver.resolve(route, fit_type, fabric_stretch, gender, size, size_step, physics)
 
     @classmethod
     def resolve_route(cls, category_or_garment_type: Optional[str]) -> CategoryRouteConfig:
@@ -758,6 +770,10 @@ class CategoryRouter:
             g_waist_3d = float(ref["waist"] + fit_spec["waist_ease"])
             g_hips_3d = float(ref["hips"] + fit_spec["hips_ease"])
             g_len_cm = max(28.0, float(base_length_cm + fit_spec["len_mod"] + step * length_step_cm))
+            dims, dims_src = self._resolve_garment_dims(route, fit_type, fabric_stretch, gender, sz, step,
+                                                        g_chest_3d, g_waist_3d, g_hips_3d, g_len_cm)
+            g_chest_3d, g_waist_3d, g_hips_3d = dims["chest_3d"], dims["waist_3d"], dims["hips_3d"]
+            g_len_cm = float(dims["length_cm"])
 
             # Project 3D garment circumferences to 2D front flat widths using ANSUR body-to-drape ratios
             drape_step_factor = self.GARMENT_DRAPE_FLATTEN  # sabit: beden farkı zaten 3B çevrede (çift sayım yok)
@@ -804,6 +820,7 @@ class CategoryRouter:
                 "user_chest_2d_cm": round(u_chest_2d, 1),
                 "user_waist_2d_cm": round(u_waist_2d, 1),
                 "user_hips_2d_cm": round(u_hips_2d, 1),
+                "dims_source": dims_src,
             }
         return chart
 
@@ -889,6 +906,11 @@ class CategoryRouter:
             g_chest_3d += delta_circ * 0.5
             g_waist_3d += delta_circ * 0.5
             g_hips_3d += delta_circ * 0.5
+
+        dims, dims_src = self._resolve_garment_dims(route, fit_type, fabric_stretch, gender, norm_sz, size_step,
+                                                    g_chest_3d, g_waist_3d, g_hips_3d, float(garment_length_cm))
+        g_chest_3d, g_waist_3d, g_hips_3d = dims["chest_3d"], dims["waist_3d"], dims["hips_3d"]
+        garment_length_cm = float(dims["length_cm"])
 
         u_chest_w = self.ansur.circumference_to_width(u_chest, "chest")
         u_chest_d = self.ansur.circumference_to_depth(u_chest, "chest")
@@ -1083,6 +1105,8 @@ class CategoryRouter:
                 "vis_ratio_knee": vis_ratio_knee,
                 "vis_ratio_hem": vis_ratio_hem,
                 **{k: float(v) for k, v in leg_metrics.items()},
+                "garment_length_cm": float(garment_length_cm),
             },
             fit_type=str(fit_type or ""),
+            dims_source=dims_src,
         )

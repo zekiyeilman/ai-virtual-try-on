@@ -505,6 +505,61 @@ class DeFactoScraper:
         return saved
 
 
+def defacto_otonom_boru_hatti(url: str) -> Optional[Dict[str, object]]:
+    """Sanal Kabin için tek ürün hattı (`vton_otonom_boru_hatti` ile aynı dönüş anahtarları + `product_record`).
+
+    goruntu/ altına Trendyol hattıyla aynı dosyaları yazar: olcu_ref.jpg (tam boy ön manken), on.jpg / arka.jpg
+    (düz zemin varsa o — kıyafet ayıklama için en temiz kaynak — yoksa manken), yan.jpg (manken yan).
+    Manken ölçüleriyle kalibrasyon belleğini (CALIBRATION_JSON) günceller. `product_record['size_table']`
+    motorun seçilen bedenin GERÇEK ölçülerini kullanmasını sağlar."""
+    from ..paths import CALIBRATION_JSON, goruntu
+    from .calibration import MediaPipeAdaptiveCalibrator
+
+    with DeFactoScraper(min_delay_s=1.0, jitter_s=1.0) as s:
+        rec = s.fetch_product(url)
+        imgs: List[Optional[np.ndarray]] = []
+        classified: List[Tuple[int, ViewResult]] = []
+        for i, pic in enumerate(rec["pictures"]):
+            img = s.gorsel_indir(CDN_URL.format(name=pic["name"]))
+            imgs.append(img)
+            if img is not None:
+                classified.append((i, classify_view(img)))
+    if not classified:
+        return None
+
+    chosen = select_views(classified)
+    plan = {
+        "ref_image_path": ("olcu_ref.jpg", chosen.get("olcu_ref", chosen.get("on"))),
+        "on_image_path": ("on.jpg", chosen.get("duz_on", chosen.get("on"))),
+        "arka_image_path": ("arka.jpg", chosen.get("duz_arka", chosen.get("arka"))),
+        "yan_image_path": ("yan.jpg", chosen.get("yan")),
+    }
+    out: Dict[str, object] = {}
+    for key, (fname, idx) in plan.items():
+        path = goruntu(fname)
+        if idx is not None and imgs[idx] is not None:
+            cv2.imwrite(path, imgs[idx], [cv2.IMWRITE_JPEG_QUALITY, 95])
+            out[key] = path
+        else:
+            out[key] = None
+            if fname in ("arka.jpg", "yan.jpg") and Path(path).exists():
+                Path(path).unlink()  # önceki ürünün görseli yanlışlıkla kullanılmasın
+
+    if out.get("ref_image_path"):
+        try:
+            cal = MediaPipeAdaptiveCalibrator().process_image(
+                cv2.imread(str(out["ref_image_path"])), ground_truth=rec["olcumler"], demografi=rec["demografi"])
+            Path(CALIBRATION_JSON).write_text(json.dumps(cal, indent=4, ensure_ascii=False), encoding="utf-8")
+        except Exception as e:  # kalibrasyon hatası ürün verisini geçersiz kılmaz
+            print(f"[DeFacto] Kalibrasyon atlandı: {e}")
+
+    out.update({"ground_truth": rec["olcumler"], "beden_tablosu": None, "demografi": rec["demografi"],
+                "product_record": rec,
+                "views": {name: classified_vr.view for name, idx in chosen.items()
+                          for i, classified_vr in classified if i == idx}})
+    return out
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")

@@ -240,3 +240,48 @@ def test_html_table_escapes_and_colors():
     out = html_table(pd.DataFrame([{"Ölçü": "<b>x</b>", "±%5 isabet (%)": 85.0}]))
     assert "&lt;b&gt;" in out and "acc-good" in out
     assert "Veri yok" in html_table(pd.DataFrame())
+
+
+# --- Kıyafet ölçü kaynağı (ürün tablosu → ML → fizik) ---
+def test_pick_table_row_prefers_standard_label():
+    from vton.garment_dims import pick_table_row
+
+    table = {"32": {"Bel": 36}, "34": {"Bel": 38}, "44": {"Bel": 49}, "46": {"Bel": 52}, "S": {}}
+    assert pick_table_row(table, "XS")[0] == "34"
+    assert pick_table_row(table, "XXL")[0] == "44"
+    assert pick_table_row(table, "S") is None      # boş satır kullanılmaz
+    assert pick_table_row(table, "M") is None
+
+
+def test_resolver_uses_product_table_then_falls_back():
+    from vton.category_router import CategoryRouter
+    from vton.garment_dims import GarmentDimsResolver
+
+    rec = {"product_name": "Jean", "size_table": {"36": {"Bel": 40.0, "Basen": 50.5, "Önden uzunluk": 105.5}}}
+    route = CategoryRouter.resolve_route("Alt Giyim - Pantolon / Jean / Eşofman")
+    physics = {"chest_3d": 90.0, "waist_3d": 70.0, "hips_3d": 99.0, "length_cm": 102.0}
+    r = GarmentDimsResolver(rec, use_ml=False)
+    dims, src = r.resolve(route, "Oversize / Rahat Kalıp", "Esnek Değil", "Kadın", "S", -1.0, physics)
+    assert (dims["waist_3d"], dims["hips_3d"], dims["length_cm"]) == (80.0, 101.0, 105.5)
+    assert dims["chest_3d"] == 90.0 and src["chest_3d"] == "fizik tahmini"
+    assert src["hips_3d"].startswith("ürün ölçü tablosu")
+    dims_m, _ = r.resolve(route, "Oversize", "", "Kadın", "M", 0.0, physics)   # tabloda yok → fizik
+    assert dims_m == physics
+
+
+def test_router_applies_resolver_to_size_chart_and_scale():
+    import numpy as np
+
+    from vton.category_router import CategoryRouter
+    from vton.garment_dims import GarmentDimsResolver
+
+    gt_type = "Alt Giyim - Pantolon / Jean / Eşofman"
+    router = CategoryRouter()
+    base = router.compute_size_chart_comparison(gt_type, "Oversize", "", "Kadın", {}, 0.1, 102.0, "S", "S")
+    router.garment_dims_resolver = GarmentDimsResolver({"size_table": {"36": {"Basen": 50.5}}}, use_ml=False)
+    chart = router.compute_size_chart_comparison(gt_type, "Oversize", "", "Kadın", {}, 0.1, 102.0, "S", "S")
+    assert chart["S"]["hips_3d_cm"] == 101.0 != base["S"]["hips_3d_cm"]
+    assert chart["M"]["hips_3d_cm"] == base["M"]["hips_3d_cm"]
+    spec = router.compute_asymmetric_drape_scaling(np.full((32, 32, 4), 255, np.uint8), 0.0, 102.0, 0.1, {},
+                                                   gt_type, "Oversize", "", desired_size="S")
+    assert spec.extra_metrics["garment_hips_3d_cm"] == 101.0 and "hips_3d" in spec.dims_source
