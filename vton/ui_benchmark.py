@@ -212,22 +212,32 @@ def _product_index() -> List[Dict[str, str]]:
         name = gt.get("product_name") or ""
         cat = CATEGORY_TR.get(gt["category"], gt["category"])
         fit = gt["garment_gt"].get("fit_type") or ""
-        out.append({"id": pdir.name, "label": f"{pdir.name} · {cat} · {fit} · {name[:60]}",
+        woman = str(gt.get("demografi") or gt.get("gender") or "kadin").lower().startswith(("k", "f", "w"))
+        part = "upper" if gt["category"] == "upper_body" else "lower"   # elbise/tulum alt grupta
+        out.append({"id": pdir.name, "group": f"{'f' if woman else 'm'}_{part}", "label": f"{pdir.name} · {cat} · {fit} · {name[:60]}",
                     "key": norm_tr(f"{pdir.name} {name} {cat} {fit} {gt.get('gender', '')}")})
     return out
 
 
+PRODUCT_GROUPS = (("f_upper", "👚 Kadın · Üst giyim"), ("f_lower", "👖 Kadın · Alt giyim (+ elbise / tulum)"),
+                  ("m_upper", "👕 Erkek · Üst giyim"), ("m_lower", "👖 Erkek · Alt giyim"))
+
+
 def search_products(query: str, limit: int = 30):
+    """Aramayı 4 gruba böler (kadın/erkek × üst/alt); dönüş: 4 Radio güncellemesi + not."""
     from .scraper.defacto import norm_tr
 
     terms = norm_tr(query or "").split()
     idx = _product_index()
     hits = [p for p in idx if all(t in p["key"] for t in terms)]
-    if terms:
-        note = f"{len(hits)} ürün bulundu" + (f" (ilk {limit} gösteriliyor)" if len(hits) > limit else "")
-    else:
-        note = f"Veri setinde {len(idx)} ürün — aramak için ad, numara, kategori veya kalıp yazın"
-    return gr.update(choices=[(p["label"], p["id"]) for p in hits[:limit]], value=None), note
+    updates = []
+    for key, _ in PRODUCT_GROUPS:
+        grp = [p for p in hits if p["group"] == key]
+        updates.append(gr.update(choices=[(p["label"], p["id"]) for p in grp[:limit]], value=None,
+                                 label=f"{len(grp)} ürün" + (f" (ilk {limit})" if len(grp) > limit else "")))
+    note = (f"{len(hits)} ürün bulundu" if terms else
+            f"Veri setinde {len(idx)} ürün — aramak için ad, numara, kategori veya kalıp yazın")
+    return (*updates, note)
 
 
 def _nan_to_none(o):
@@ -370,6 +380,21 @@ def product_detail(pid: Optional[str]):
 # ---------------------------------------------------------------------------
 # Sekme düzeni
 # ---------------------------------------------------------------------------
+def crawl_status() -> str:
+    from .crawl_monitor import status_html
+    return status_html()
+
+
+def crawl_start_fn() -> str:
+    from .crawl_monitor import start_crawl
+    return start_crawl()
+
+
+def crawl_stop_fn() -> str:
+    from .crawl_monitor import stop_crawl
+    return stop_crawl()
+
+
 def build_benchmark_tab(demo: gr.Blocks) -> None:
     from .scraper.defacto import ALL_CATEGORIES
 
@@ -393,6 +418,15 @@ def build_benchmark_tab(demo: gr.Blocks) -> None:
                 by_measure = gr.HTML()
                 by_fit = gr.HTML()
         with gr.Column(scale=2):
+            gr.Markdown("#### 📡 Tüm katalog taraması (DeFacto)")
+            crawl_html = gr.HTML()
+            with gr.Row():
+                crawl_start = gr.Button("▶ Başlat / Devam et", size="sm")
+                crawl_stop = gr.Button("■ Durdur", size="sm", variant="stop")
+            crawl_msg = gr.Markdown()
+            gr.Markdown("<small>Tarama ayrı bir süreçtir: arayüzü kapatsan da sürer, panel 15 sn'de bir yenilenir. "
+                        "Çocuk ürünleri ve veri setindekiler atlanır; site engellerse durur.</small>")
+            crawl_timer = gr.Timer(15)
             with gr.Accordion("① Veri Topla (DeFacto)", open=False):
                 ds_info = gr.Markdown()
                 ds_table = gr.HTML()
@@ -400,19 +434,23 @@ def build_benchmark_tab(demo: gr.Blocks) -> None:
                                         label="Kategoriler")
                 with gr.Row():
                     limit = gr.Slider(0, 500, value=0, step=10, label="Kategori başına yeni ürün (0 = tümü)")
-                    delay = gr.Slider(3, 15, value=4, step=1, label="İstek arası bekleme (sn)")
+                    delay = gr.Slider(3, 15, value=4, step=1, label="İstek arası en az bekleme (sn, +0–3 rastgele)")
                 collect_btn = gr.Button("① Veri Topla")
                 collect_log = gr.Textbox(label="Kazıma günlüğü", lines=8, max_lines=12, autoscroll=True)
-                gr.Markdown("<small>Liste sayfası sonuna kadar kaydırılır; veri setinde olan ürünler sayfası açılmadan "
-                            "atlanır. Tüm katalog için terminal: `python -m vton.scraper.defacto --all`. "
-                            "Site engellerse tarama durur; koruma aşılmaz.</small>")
+                gr.Markdown("<small>Seçili kategorileri bu sekmede tarar (sekme kapanınca durur). Tüm katalog için "
+                            "yukarıdaki panel. Veri setinde olan ürünler sayfası açılmadan atlanır.</small>")
 
     gr.Markdown("### ④ Ürün Ara")
     with gr.Row():
         query = gr.Textbox(label="Ara (ad, ürün no, kategori, kalıp)", placeholder="ör. jean oversize, 3376831, elbise",
                            scale=3)
         found = gr.Markdown()
-    results = gr.Radio(label="Sonuçlar", choices=[], interactive=True)
+    radios = []
+    with gr.Row(equal_height=False):
+        for _key, title in PRODUCT_GROUPS:
+            with gr.Column(min_width=260):
+                gr.Markdown(f"**{title}**")
+                radios.append(gr.Radio(label="", choices=[], interactive=True))
     with gr.Row(equal_height=False):
         product_gallery = gr.Gallery(label="Görseller", columns=3, height=380, scale=2)
         with gr.Column(scale=3):
@@ -421,10 +459,17 @@ def build_benchmark_tab(demo: gr.Blocks) -> None:
 
     view_outputs = [goal, status, by_measure, by_fit, chart, ds_info, ds_table]
     demo.load(refresh_view, None, view_outputs)
-    demo.load(search_products, [query], [results, found])
+    demo.load(search_products, [query], [*radios, found])
+    demo.load(crawl_status, None, [crawl_html])
+    crawl_timer.tick(crawl_status, None, [crawl_html])
+    crawl_start.click(crawl_start_fn, None, [crawl_msg]).then(crawl_status, None, [crawl_html])
+    crawl_stop.click(crawl_stop_fn, None, [crawl_msg]).then(crawl_status, None, [crawl_html])
     calc_btn.click(compute_accuracy, [with_body], view_outputs)
     collect_btn.click(collect_data, [cats, limit, delay], [collect_log]).then(refresh_view, None, view_outputs)
     train_btn.click(train_model, None, [train_md, goal, chart])
-    query.submit(search_products, [query], [results, found])
-    query.change(search_products, [query], [results, found])
-    results.change(product_detail, [results], [product_gallery, product_table, product_md])
+    query.submit(search_products, [query], [*radios, found])
+    query.change(search_products, [query], [*radios, found])
+    for i, radio in enumerate(radios):   # .input: yalnız kullanıcı seçince; diğer grupların seçimi temizlenir
+        radio.input(product_detail, [radio], [product_gallery, product_table, product_md])
+        radio.input(lambda _v, i=i: [gr.update(value=None) if j != i else gr.update() for j in range(len(radios))],
+                    [radio], radios)

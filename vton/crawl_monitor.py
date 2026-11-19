@@ -1,0 +1,252 @@
+"""Tüm katalog DeFacto taramasını arayüzden izleme / başlatma / durdurma.
+
+Tarama ayrı bir süreçtir (`python -m vton.scraper.defacto --all`, çıktısı `out/defacto_crawl.log`); arayüz
+kapansa da sürer. Durum, günlük satırlarından ve veri setindeki dosya zamanlarından çıkarılır; süreç
+`psutil` ile komut satırından bulunur (terminalden başlatılmış tarama da görünür).
+"""
+from __future__ import annotations
+
+import html
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List, Optional
+
+from .paths import PROJECT_ROOT
+from .scraper.defacto import ALL_CATEGORIES, DEFACTO_DATASET_DIR
+
+LOG_PATH = PROJECT_ROOT / "out" / "defacto_crawl.log"
+CRAWL_MODULE = "vton.scraper.defacto"
+START_MARK = "=== Tarama başladı"
+
+_RE_LISTED = re.compile(r"\[DeFacto\] ([a-z0-9\-]+): listede (\d+) ürün, (\d+) zaten veri setinde")
+_RE_CAT_DONE = re.compile(r"\[DeFacto\] ([a-z0-9\-]+): (\d+) yeni ürün \| veri seti: (\d+)")
+_RE_SAVED = re.compile(r"\[DeFacto\] (\d{6,}): (\w+)/(\S+) \|")
+_RE_SKIPPED = re.compile(r"atlandı")
+
+
+@dataclass
+class CrawlLog:
+    """Günlüğün (son başlatmadan itibaren) özeti."""
+    done_categories: List[str] = field(default_factory=list)
+    current: Optional[str] = None
+    listed: int = 0
+    to_open: int = 0          # listede olup veri setinde olmayanlar
+    processed: int = 0        # bu kategoride işlenen (kaydedilen + atlanan)
+    saved_total: int = 0
+    listed_sizes: dict = field(default_factory=dict)   # kategori → listedeki ürün sayısı
+    last_products: List[str] = field(default_factory=list)
+    blocked: bool = False
+    finished: bool = False
+    resting: bool = False
+    offline: bool = False
+    error: Optional[str] = None
+
+
+def parse_log(text: str) -> CrawlLog:
+    if START_MARK in text:
+        text = text[text.rindex(START_MARK):]
+    st = CrawlLog()
+    for line in text.splitlines():
+        line = line.strip()
+        if m := _RE_LISTED.search(line):
+            st.current, st.listed = m.group(1), int(m.group(2))
+            st.to_open, st.processed = max(0, st.listed - int(m.group(3))), 0
+            st.listed_sizes[st.current] = st.listed
+            st.resting = False
+        elif m := _RE_CAT_DONE.search(line):
+            if m.group(1) not in st.done_categories:
+                st.done_categories.append(m.group(1))
+            if st.current == m.group(1):
+                st.current = None
+        elif m := _RE_SAVED.search(line):
+            st.processed += 1
+            st.saved_total += 1
+            st.resting = st.offline = False
+            st.last_products.append(f"{m.group(1)} · {m.group(2).replace('_body', '')} · {m.group(3)}")
+        elif "ENGELLEN" in line or "Kategori okunamadı" in line:
+            st.blocked = True
+        elif line.startswith("[DeFacto] Toplam"):
+            st.finished = True
+        elif "sn mola" in line:
+            st.resting = True
+        elif "İnternet bağlantısı yok" in line:
+            st.offline = True
+        elif "İnternet geri geldi" in line:
+            st.offline = False
+        elif _RE_SKIPPED.search(line) and line.startswith("[DeFacto]"):
+            st.processed += 1
+        elif line.startswith("Traceback"):
+            st.error = "Tarama hatayla durdu (günlüğe bakın)"
+    st.last_products = st.last_products[-6:]
+    return st
+
+
+# ---------------------------------------------------------------------------
+# Süreç yönetimi
+# ---------------------------------------------------------------------------
+def _is_crawl(proc) -> bool:
+    try:
+        cmd = proc.cmdline()
+    except Exception:
+        return False
+    return CRAWL_MODULE in cmd and "-m" in cmd
+
+
+def find_crawl_process():
+    """Çalışan tarama sürecinin en üstteki örneği (venv başlatıcısı + gerçek python iki süreç olur)."""
+    import psutil
+
+    found = [p for p in psutil.process_iter(["pid"]) if _is_crawl(p)]
+    pids = {p.pid for p in found}
+    for p in found:
+        try:
+            if p.ppid() not in pids:
+                return p
+        except Exception:
+            continue
+    return found[0] if found else None
+
+
+def start_crawl() -> str:
+    if find_crawl_process() is not None:
+        return "Tarama zaten çalışıyor."
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    log = open(LOG_PATH, "a", encoding="utf-8")
+    log.write(f"\n{START_MARK} {time.strftime('%Y-%m-%d %H:%M')} ===\n")
+    log.flush()
+    flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    breakaway = 0x01000000   # CREATE_BREAKAWAY_FROM_JOB: VS Code/terminal kapanınca süreç ölmesin
+    cmd = [sys.executable, "-m", CRAWL_MODULE, "--all"]
+    try:
+        subprocess.Popen(cmd, cwd=str(PROJECT_ROOT), env=env, stdout=log, stderr=subprocess.STDOUT,
+                         creationflags=flags | breakaway)
+    except OSError:   # üst süreç job'dan ayrılmaya izin vermiyor
+        subprocess.Popen(cmd, cwd=str(PROJECT_ROOT), env=env, stdout=log, stderr=subprocess.STDOUT, creationflags=flags)
+    log.close()
+    return "Tarama başlatıldı. Veri setinde olan ürünler atlanır; kaldığı yerden devam eder."
+
+
+def stop_crawl() -> str:
+    proc = find_crawl_process()
+    if proc is None:
+        return "Çalışan tarama yok."
+    import psutil
+
+    procs = proc.children(recursive=True) + [proc]   # python + chromedriver + Chrome
+    for p in procs:
+        try:
+            p.terminate()
+        except psutil.Error:
+            pass
+    psutil.wait_procs(procs, timeout=10)
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("[DeFacto] Arayüzden durduruldu.\n")
+    except OSError:
+        pass
+    return "Tarama durduruldu. 'Başlat' ile kaldığı yerden sürer."
+
+
+# ---------------------------------------------------------------------------
+# Hız ve görünüm
+# ---------------------------------------------------------------------------
+def dataset_stats(window: int = 40):
+    """(ürün sayısı, son `window` ürüne göre sn/ürün, son kayıttan beri geçen sn)."""
+    mtimes = []
+    root = Path(DEFACTO_DATASET_DIR)
+    if root.exists():
+        with os.scandir(root) as it:
+            for e in it:
+                try:
+                    mtimes.append(os.stat(os.path.join(e.path, "ground_truth.json")).st_mtime)
+                except OSError:
+                    pass
+    if not mtimes:
+        return 0, None, None
+    mtimes.sort()
+    recent = mtimes[-window:]
+    rate = (recent[-1] - recent[0]) / (len(recent) - 1) if len(recent) >= 5 else None
+    return len(mtimes), rate, time.time() - mtimes[-1]
+
+
+def _dur(sec: Optional[float]) -> str:
+    if sec is None:
+        return "—"
+    sec = int(sec)
+    if sec < 90:
+        return f"{sec} sn"
+    if sec < 5400:
+        return f"{sec // 60} dk"
+    h, m = divmod(sec // 60, 60)
+    return f"{h} sa {m} dk" if h < 48 else f"{h // 24} gün {h % 24} sa"
+
+
+def _bar(frac: float, color: str) -> str:
+    pct = max(0.0, min(1.0, frac)) * 100
+    return (f"<div style='height:10px;border-radius:5px;background:var(--background-fill-secondary);overflow:hidden'>"
+            f"<div style='width:{pct:.1f}%;height:100%;background:{color}'></div></div>")
+
+
+def status_html() -> str:
+    try:
+        text = LOG_PATH.read_text(encoding="utf-8", errors="replace") if LOG_PATH.exists() else ""
+    except OSError:
+        text = ""
+    st = parse_log(text)
+    running = find_crawl_process() is not None
+    n_items, rate, since = dataset_stats()
+
+    if running and st.offline:
+        badge, col = "📶 İnternet yok — bağlantı bekleniyor (gelince kendiliğinden sürer)", "#d97706"
+    elif running:
+        badge, col = ("☕ Molada (insan hızında gezinme)", "#2563eb") if st.resting else ("● Çalışıyor", "#16a34a")
+    elif st.blocked:
+        badge, col = "⛔ Site engelledi — durdu (birkaç saat sonra Başlat)", "#dc2626"
+    elif st.finished:
+        badge, col = "✓ Tamamlandı", "#16a34a"
+    elif st.error:
+        badge, col = f"✗ {st.error}", "#dc2626"
+    else:
+        badge, col = "○ Çalışmıyor", "#64748b"
+
+    n_cat = len(ALL_CATEGORIES)
+    done = [c for c in ALL_CATEGORIES if c in st.done_categories]
+    cat_pos = len(done) + (1 if st.current else 0)
+    parts = [f"<div class='fit-sum'><div style='display:flex;justify-content:space-between;align-items:center;"
+             f"margin-bottom:8px'><b style='color:{col}'>{badge}</b>"
+             f"<span style='font-size:22px;font-weight:700'>{n_items} ürün</span></div>"]
+    parts.append(f"<div style='font-size:13px;margin:6px 0 3px'>Kategoriler: <b>{len(done)}/{n_cat}</b> bitti</div>"
+                 + _bar(len(done) / n_cat, "#4f46e5"))
+    if st.current:
+        frac = st.processed / st.to_open if st.to_open else 0.0
+        left = max(0, st.to_open - st.processed)
+        eta_cat = left * rate if (rate and running) else None
+        parts.append(f"<div style='font-size:13px;margin:10px 0 3px'>Şu an <b>{html.escape(st.current)}</b> "
+                     f"({cat_pos}/{n_cat}): {st.processed}/{st.to_open} yeni ürün "
+                     f"<small>(listede {st.listed}; kalan süre ≈ {_dur(eta_cat)})</small></div>"
+                     + _bar(frac, "#16a34a"))
+    # toplam: kalan kategoriler, şimdiye dek görülen kategorilerin ortalama liste boyunda varsayılır
+    sizes = list(st.listed_sizes.values())
+    if running and rate and sizes:
+        left_now = max(0, st.to_open - st.processed) if st.current else 0
+        total_eta = (left_now + (n_cat - cat_pos) * sum(sizes) / len(sizes)) * rate
+        eta_txt = f"≈ {_dur(total_eta)} <small>(kaba tahmin; kategori boyları farklı)</small>"
+    else:
+        eta_txt = "—"
+    parts.append("<table class='acc-table' style='margin-top:10px'><tbody>"
+                 f"<tr><td>Hız</td><td class='num'>{'—' if not rate else f'{rate:.0f} sn / ürün ({3600 / rate:.0f} ürün/saat)'}</td></tr>"
+                 f"<tr><td>Son kayıt</td><td class='num'>{_dur(since)} önce</td></tr>"
+                 f"<tr><td>Bu taramada eklenen</td><td class='num'>{st.saved_total}</td></tr>"
+                 f"<tr><td>Tüm katalog için kalan</td><td class='num'>{eta_txt}</td></tr></tbody></table>")
+    if st.last_products:
+        items = "".join(f"<li>{html.escape(p)}</li>" for p in reversed(st.last_products))
+        parts.append(f"<div style='font-size:12px;margin-top:8px;opacity:.8'>Son eklenenler:<ul style='margin:2px 0 0 "
+                     f"18px'>{items}</ul></div>")
+    parts.append("</div>")
+    return "".join(parts)

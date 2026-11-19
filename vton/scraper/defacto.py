@@ -54,10 +54,12 @@ SKIP_FILE = "_atlananlar.txt"   # kategorisi çözülemeyen / çocuk ürünleri:
 KID_DEMOGRAPHICS = ("cocuk", "bebek")
 KID_URL_WORDS = {"cocuk", "bebek", "kiz", "genc"}
 
-# Uzun tarama hızı (sayfa başına): en az 3 sn + 0–3 sn rastgele; görsel indirmeyle birlikte ürün başına
-# ~7–9 sn (≈7 sayfa/dk, insan gezinme hızı). Her REST_EVERY üründe REST_S sn mola. Engellenirse durur.
-DEFAULT_DELAY_S = 3.0
+# Uzun tarama hızı: ürün sayfası istekleri arası en az 4 sn + 0–3 sn rastgele (≈10 sayfa/dk, hızlı gezinen
+# bir alışverişçi). Görseller CDN'den paralel iner ve bu süreye gizlenir; her REST_EVERY üründe REST_S sn
+# mola. Engellenirse durur (koruma aşılmaz).
+DEFAULT_DELAY_S = 4.0
 DEFAULT_JITTER_S = 3.0
+IMAGE_WORKERS = 4
 REST_EVERY = 40
 REST_S = (60.0, 120.0)
 
@@ -108,6 +110,31 @@ def product_id_of(url: str) -> Optional[str]:
 
 class DeFactoAccessError(RuntimeError):
     """Site erişimi engelledi (WAF / 403). Tarama durdurulmalı; koruma aşılmaya çalışılmaz."""
+
+
+NET_CHECK_URL = "https://www.google.com/generate_204"
+NET_WAIT_MAX_S = 3600.0   # internet bu kadar gelmezse tarama durur
+
+
+def network_up(timeout: float = 5.0) -> bool:
+    try:
+        return requests.get(NET_CHECK_URL, timeout=timeout).status_code < 400
+    except requests.RequestException:
+        return False
+
+
+def wait_for_network(max_wait_s: float = NET_WAIT_MAX_S) -> bool:
+    """İnternet kopukken bekler (30 sn aralıkla yoklar). Gelirse True."""
+    if network_up():
+        return True
+    print("[DeFacto] İnternet bağlantısı yok — bekleniyor")
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < max_wait_s:
+        time.sleep(30.0)
+        if network_up():
+            print("[DeFacto] İnternet geri geldi — devam")
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +440,7 @@ class DeFactoScraper:
             from .trendyol import _yerel_chromedriver_servisi
 
             opts = Options()
+            opts.page_load_strategy = "eager"   # DOM hazır olunca döner; veri (VIEWED_PRODUCT) _open'da beklenir
             if self.headless:
                 opts.add_argument("--headless=new")
             for arg in ("--window-size=1366,2000", "--lang=tr-TR", "--no-sandbox", "--disable-dev-shm-usage"):
@@ -438,17 +466,35 @@ class DeFactoScraper:
 
     def _open(self, url: str, ready_js: str) -> None:
         """Sayfayı açar; `ready_js` doğru dönene kadar bekler. Engellenirse bir kez geri çekilip tekrar dener."""
-        for attempt in range(2):
+        from selenium.common.exceptions import TimeoutException, WebDriverException
+
+        attempt, net_retries = 0, 0
+        while attempt < 2:
             self._throttle()
-            self.driver.get(url)
-            deadline = time.monotonic() + 20.0
-            while time.monotonic() < deadline:
-                if "access denied" in (self.driver.title or "").lower():
-                    break
-                if self.driver.execute_script(f"return !!({ready_js});"):
-                    return
-                time.sleep(0.5)
-            if attempt == 0:
+            try:
+                try:
+                    self.driver.get(url)
+                except TimeoutException:   # yavaş alt kaynak: veri hazır olabilir, aşağıda yoklanır
+                    pass
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline:
+                    if "access denied" in (self.driver.title or "").lower():
+                        break
+                    if self.driver.execute_script(f"return !!({ready_js});"):
+                        return
+                    time.sleep(0.5)
+            except WebDriverException as e:   # takılan Chrome: kapat, yeni tarayıcıyla bir kez daha dene
+                print(f"[DeFacto] Tarayıcı yanıt vermedi ({type(e).__name__}), yeniden başlatılıyor")
+                self.kapat()
+            # İnternet kopukluğu engelleme sayılmaz: bağlantı gelene kadar bekle, denemeyi harcamadan tekrar aç
+            if not network_up() and net_retries < 20:
+                net_retries += 1
+                if not wait_for_network():
+                    raise DeFactoAccessError("İnternet bağlantısı 1 saat gelmedi")
+                self.kapat()
+                continue
+            attempt += 1
+            if attempt == 1:
                 time.sleep(self.min_delay_s * 4)
         raise DeFactoAccessError(f"Sayfa yüklenemedi veya erişim engellendi: {url}")
 
@@ -458,7 +504,10 @@ class DeFactoScraper:
         kaydırmada 24 ürün daha yükler. Yeni ürün gelmeyene (`max_idle_scrolls` deneme) ya da `limit`
         (None = tümü) dolana kadar kaydırır. `skip_ids` (veri setinde olanlar) sonuca eklenmez."""
         skip = {str(i) for i in skip_ids}
-        self._open(f"{BASE_URL}/{category_slug.strip('/')}", "document.querySelector('a[href]')")
+        # Liste sayfası tam yüklenmeli: sonsuz kaydırma betiği 'complete' öncesi bağlanmamış olabilir
+        self._open(f"{BASE_URL}/{category_slug.strip('/')}",
+                   "document.readyState === 'complete' && document.querySelector('a[href]')")
+        time.sleep(2.0)
         seen: Dict[str, None] = {}
         idle = 0
         while idle < max_idle_scrolls:
@@ -548,19 +597,19 @@ class DeFactoScraper:
             return out_dir
         out_dir.mkdir(parents=True, exist_ok=True)
 
-        imgs: List[Optional[np.ndarray]] = []
+        from concurrent.futures import ThreadPoolExecutor
+
+        urls = [CDN_URL.format(name=pic["name"]) for pic in rec["pictures"]]
+        with ThreadPoolExecutor(max_workers=IMAGE_WORKERS) as pool:   # statik CDN, ana siteye istek değil
+            imgs: List[Optional[np.ndarray]] = list(pool.map(self.gorsel_indir, urls))
         routing, classified = [], []
-        for i, pic in enumerate(rec["pictures"]):
-            img_url = CDN_URL.format(name=pic["name"])
-            img = self.gorsel_indir(img_url)
-            imgs.append(img)
+        for i, (pic, img_url, img) in enumerate(zip(rec["pictures"], urls, imgs)):
             entry = {"url": img_url, "site_perspective": pic["site_perspective"]}
             if img is not None:
                 vr = classify_view(img)
                 classified.append((i, vr))
                 entry.update(vr.to_dict())
             routing.append(entry)
-            time.sleep(0.3 + random.uniform(0.0, 0.4))
 
         fq = flat_quality_of(imgs, classified)
         for i, q in fq.items():
@@ -598,7 +647,7 @@ class DeFactoScraper:
                     saved.append(p)
             except DeFactoAccessError as e:
                 print(f"[DeFacto] ERİŞİM ENGELLENDİ — tarama durduruldu: {e}")
-                break
+                raise
             except Exception as e:  # tek ürünün bozuk verisi taramayı durdurmaz
                 print(f"[DeFacto] Ürün atlandı ({type(e).__name__}: {e}): {url}")
         return saved
@@ -685,10 +734,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             try:
                 urls = s.collect_product_urls(cat, limit=args.limit,
                                               skip_ids=() if args.overwrite else s.known_ids())
-            except DeFactoAccessError as e:
-                print(f"[DeFacto] Kategori okunamadı: {e}")
-                continue
-            saved = s.build_dataset(urls, overwrite=args.overwrite)
+                saved = s.build_dataset(urls, overwrite=args.overwrite)
+            except DeFactoAccessError as e:   # engel: hiçbir kategoriye devam edilmez
+                print(f"[DeFacto] ERİŞİM ENGELLENDİ — tarama durduruldu ({cat}): {e}")
+                break
             total += len(saved)
             print(f"[DeFacto] {cat}: {len(saved)} yeni ürün | veri seti: {len(s.known_ids())}")
     print(f"[DeFacto] Toplam {total} ürün kaydedildi → {args.out}")

@@ -118,3 +118,21 @@ def test_kid_products_are_skipped_by_url():
     assert is_kid_url("https://www.defacto.com.tr/erkek-bebek-body-1234567")
     assert not is_kid_url("https://www.defacto.com.tr/sekiz-cepli-jean-1234567")
     assert not is_kid_url("https://www.defacto.com.tr/low-rise-relaxed-jean-3376831")
+
+
+def test_crawl_log_parsing_tracks_category_progress():
+    from vton.crawl_monitor import START_MARK, parse_log
+    log = "\n".join([
+        "[DeFacto] eski-kategori: 5 yeni ürün | veri seti: 10",
+        f"{START_MARK} 2026-11-20 10:00 ===",
+        "[DeFacto] kadin-t-shirt: listede 100 ürün, 20 zaten veri setinde",
+        "[DeFacto] 3563180: upper_body/Oversize | manken 177.0cm 78.0/63.0/90.0 beden=M | görseller=['on']",
+        "[DeFacto] Çocuk ürünü, atlandı: https://x/kiz-cocuk-1234567",
+        "[DeFacto] 40 ürün açıldı — 75 sn mola",
+    ])
+    st = parse_log(log)
+    assert st.current == "kadin-t-shirt" and st.to_open == 80
+    assert st.processed == 2 and st.saved_total == 1 and st.resting
+    assert st.done_categories == []          # son başlatmadan öncesi sayılmaz
+    st2 = parse_log(log + "\n[DeFacto] kadin-t-shirt: 1 yeni ürün | veri seti: 11\n[DeFacto] ERİŞİM ENGELLENDİ — x")
+    assert st2.done_categories == ["kadin-t-shirt"] and st2.current is None and st2.blocked
