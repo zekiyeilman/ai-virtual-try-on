@@ -171,7 +171,13 @@ def dataset_stats(window: int = 40):
         return 0, None, None
     mtimes.sort()
     recent = mtimes[-window:]
-    rate = (recent[-1] - recent[0]) / (len(recent) - 1) if len(recent) >= 5 else None
+    rate = None
+    if len(recent) >= 5:
+        # Araya giren duraklamalar (tarama durdurulup yeniden başlatıldı) hıza karışmasın: 10 dk'dan uzun boşluklar atılır,
+        # ortalama alınır (40 üründe bir 60-120 sn mola süreye dahildir, kalan süre tahmini iyimser kalmaz).
+        gaps = [b - a for a, b in zip(recent, recent[1:]) if 0 <= b - a <= 600]
+        if len(gaps) >= 4:
+            rate = float(sum(gaps) / len(gaps))
     return len(mtimes), rate, time.time() - mtimes[-1]
 
 
