@@ -15,6 +15,7 @@ DATASET = PROJECT_ROOT / "dataset" / "defacto"
 FEATURES_CSV = PROJECT_ROOT / "out" / "benchmark" / "photo_features.csv"
 CACHE_NAME = "photo_measure.json"
 CACHE_VERSION = 4
+FLAT_VERSION = 2   # 2: GrabCut'lı düz zemin maskesi (açık renkli kıyafetler)
 MODEL_IMAGES = ("olcu_ref.jpg", "on.jpg")
 FLAT_IMAGES = ("duz_on.jpg", "duz_arka.jpg")
 
@@ -36,7 +37,8 @@ def measure_product(folder: Path, gt: dict, models=None) -> Dict[str, object]:
         r["image"] = name
         cands.append(r)
     best = pick_best(cands)
-    return {"version": CACHE_VERSION, "best": best, "candidates": cands, "flatlay": measure_flats(folder)}
+    return {"version": CACHE_VERSION, "flat_version": FLAT_VERSION, "best": best, "candidates": cands,
+            "flatlay": measure_flats(folder)}
 
 
 def measure_flats(folder: Path) -> Dict[str, Dict[str, float]]:
@@ -57,8 +59,10 @@ def load_or_measure(folder: Path, gt: dict, force: bool = False, models=None) ->
         try:
             data = json.loads(cache.read_text(encoding="utf-8"))
             if data.get("version") == CACHE_VERSION:
-                if any("fl_w50" not in v for v in (data.get("flatlay") or {}).values()):
-                    data["flatlay"] = measure_flats(folder)   # eski önbellek: yalnız düz zemin biçimi eklenir
+                if data.get("flat_version") != FLAT_VERSION:
+                    # düz zemin maskesi değişti: yalnız düz zemin yeniden ölçülür (sinir ağı yeniden çalışmaz)
+                    data["flatlay"] = measure_flats(folder)
+                    data["flat_version"] = FLAT_VERSION
                     cache.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
                 return data
         except (OSError, ValueError):

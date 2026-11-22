@@ -374,41 +374,110 @@ def build_record(vp: dict, info_items: List[str], url: str) -> Dict[str, object]
     }
 
 
+def site_view(perspective: Optional[str]) -> Tuple[Optional[str], Optional[bool]]:
+    """DeFacto'nun görsel etiketi (`PerspectiveName`) → (yön, tam_boy).
+    yön: front | back | side | flat_front | flat_back | flat | detail | None (etiket yok/bilinmiyor)."""
+    if not perspective:
+        return None, None
+    head = norm_tr(str(perspective)).split("(")[0].strip()
+    words = head.split()
+    if not words:
+        return None, None
+    if words[0] == "flat":
+        if "on" in words:
+            return "flat_front", None
+        if "arka" in words:
+            return "flat_back", None
+        return ("detail", None) if "detay" in words else ("flat", None)
+    if "aski" in words:   # site bu etiketi çoğu kez askısız DÜZ ZEMİN görsele veriyor (görsel kontrolü)
+        return "hanger", None
+    if words[0] == "detay" or "detay" in words:
+        return "detail", None
+    full = "boy" in words
+    if words[0] == "yan":
+        return "side", full
+    if "arka" in words:
+        return "back", full
+    if "on" in words:
+        return "front", full
+    return None, None
+
+
 def select_views(results: List[Tuple[int, ViewResult]],
-                 flat_quality: Optional[Dict[int, float]] = None) -> Dict[str, int]:
+                 flat_quality: Optional[Dict[int, float]] = None,
+                 site: Optional[Dict[int, Optional[str]]] = None) -> Dict[str, int]:
     """Sınıflandırılmış görseller → dosya adı başına en iyi görselin indeksi (Trendyol hattı adlandırması).
-    `flat_quality` (indeks → 0–1, `photo_measure.flatlay_quality`) verilirse düz zemin görselleri en düzgün
-    serilmişten başlayarak seçilir; katlanmış/yamuk olan (MIN_QUALITY altı) ölçü ve ayıklama için seçilmez."""
+
+    Yön önce sitenin etiketinden (`site`: indeks → PerspectiveName) alınır; etiket yoksa sınıflandırıcıdan.
+    Düz zeminde ön/arka ayrımı yalnız etiketten ya da site sırasından gelir (ilk = ön): kalite puanı yalnız AYNI
+    yöndeki görseller arasında seçim yapar, MIN_QUALITY altı (katlanmış/yamuk) hiç seçilmez."""
+    site = site or {}
     best: Dict[str, Tuple[float, int]] = {}
-    flats: List[int] = []
+    flats: Dict[str, List[int]] = {"flat_front": [], "flat_back": [], "flat": []}
     for idx, vr in results:
-        if vr.view == "flat_lay":
-            flats.append(idx)
+        sview, sfull = site_view(site.get(idx))
+        if sview == "hanger":   # 'Askı' etiketi: görsel düz zeminse etiketsiz düz zemin say, değilse kullanma
+            sview = "flat" if vr.view == "flat_lay" else "detail"
+        view = sview or vr.view
+        if view == "flat_lay" or view == "flat":
+            flats["flat"].append(idx)
             continue
-        if vr.view == "detail":
+        if view in flats:
+            flats[view].append(idx)
             continue
-        name = {"front": "on", "back": "arka", "side": "yan"}[vr.view]
+        if view not in ("front", "back", "side"):
+            continue
+        if vr.view == "flat_lay":   # site manken dediği hâlde görselde insan yok: güvenme
+            continue
+        name = {"front": "on", "back": "arka", "side": "yan"}[view]
         if name not in best or vr.score > best[name][0]:
             best[name] = (vr.score, idx)
-        if vr.view == "front" and vr.full_body and ("olcu_ref" not in best or vr.score > best["olcu_ref"][0]):
+        full = vr.full_body if sfull is None else (sfull and vr.full_body)
+        if view == "front" and full and ("olcu_ref" not in best or vr.score > best["olcu_ref"][0]):
             best["olcu_ref"] = (vr.score, idx)
     chosen = {k: v[1] for k, v in best.items()}
+
+    min_q = 0.0
     if flat_quality:
         from ..photo_measure import MIN_QUALITY
+        min_q = MIN_QUALITY
+    fq = flat_quality or {}
 
-        flats = sorted((i for i in flats if flat_quality.get(i, 1.0) >= MIN_QUALITY),
-                       key=lambda i: -flat_quality.get(i, 1.0))
-    for name, idx in zip(("duz_on", "duz_arka"), flats):
-        chosen[name] = idx
+    def pick(cands: List[int]) -> Optional[int]:
+        ok = [i for i in cands if fq.get(i, 1.0) >= min_q]
+        # puanı ölçülmüş görsel, ölçülmemişin önüne geçer; eşitlikte site sırası (önce gelen)
+        return max(ok, key=lambda i: (i in fq, fq.get(i, 1.0), -i)) if ok else None
+
+    # Site birden çok görsele 'Flat Ön' deyip hiç 'Flat Arka' demediyse sonrakiler çoğunlukla gerçek arkadır
+    # (görsel kontrolü): site sırasında ilki ön, gerisi arka adayı.
+    if not flats["flat_back"] and len(flats["flat_front"]) > 1:
+        ordered = sorted(flats["flat_front"])
+        flats["flat_front"], flats["flat_back"] = ordered[:1], ordered[1:]
+    for name, key in (("duz_on", "flat_front"), ("duz_arka", "flat_back")):
+        idx = pick(flats[key])
+        if idx is not None:
+            chosen[name] = idx
+    # Etiketsiz düz zeminler: site sırasıyla boş kalan yuvaya (ön önce gelir); kaliteye göre YER DEĞİŞTİRMEZ
+    for idx in sorted(flats["flat"]):
+        if fq.get(idx, 1.0) < min_q:
+            continue
+        for name in ("duz_on", "duz_arka"):
+            if name not in chosen:
+                chosen[name] = idx
+                break
     return chosen
 
 
-def flat_quality_of(imgs: List[Optional[np.ndarray]], results: List[Tuple[int, ViewResult]]) -> Dict[int, float]:
-    """Düz zemin görsellerinin serilme kalitesi (simetri, eğiklik, doluluk)."""
+def flat_quality_of(imgs: List[Optional[np.ndarray]], results: List[Tuple[int, ViewResult]],
+                    site: Optional[Dict[int, Optional[str]]] = None) -> Dict[int, float]:
+    """Düz zemin görsellerinin (sınıflandırıcı ya da site 'Flat' dediyse) serilme kalitesi."""
     from ..photo_measure import flatlay_mask, flatlay_quality
 
+    site = site or {}
     return {i: flatlay_quality(flatlay_mask(imgs[i]))["quality"]
-            for i, vr in results if vr.view == "flat_lay" and imgs[i] is not None}
+            for i, vr in results
+            if imgs[i] is not None and (vr.view == "flat_lay"
+                                        or (site_view(site.get(i))[0] or "").startswith("flat"))}
 
 
 # ---------------------------------------------------------------------------
@@ -445,8 +514,16 @@ class DeFactoScraper:
                 opts.add_argument("--headless=new")
             for arg in ("--window-size=1366,2000", "--lang=tr-TR", "--no-sandbox", "--disable-dev-shm-usage"):
                 opts.add_argument(arg)
+            from selenium.common.exceptions import SessionNotCreatedException
+
             servis = _yerel_chromedriver_servisi()
-            self._driver = webdriver.Chrome(options=opts, service=servis) if servis else webdriver.Chrome(options=opts)
+            try:
+                self._driver = (webdriver.Chrome(options=opts, service=servis) if servis
+                                else webdriver.Chrome(options=opts))
+            except SessionNotCreatedException:
+                # Chrome kendini güncelledi, önbellekteki chromedriver eski kaldı: selenium-manager uygununu indirir
+                print("[DeFacto] chromedriver sürümü Chrome ile uyuşmuyor — uygun sürüm indiriliyor")
+                self._driver = webdriver.Chrome(options=opts)
             self._driver.set_page_load_timeout(60)
         return self._driver
 
@@ -486,6 +563,9 @@ class DeFactoScraper:
             except WebDriverException as e:   # takılan Chrome: kapat, yeni tarayıcıyla bir kez daha dene
                 print(f"[DeFacto] Tarayıcı yanıt vermedi ({type(e).__name__}), yeniden başlatılıyor")
                 self.kapat()
+                if type(e).__name__ == "SessionNotCreatedException":
+                    # engelleme değil, kurulum sorunu: boşuna "erişim engellendi" deme
+                    raise RuntimeError(f"Chrome/chromedriver başlatılamadı: {str(e)[:200]}") from e
             # İnternet kopukluğu engelleme sayılmaz: bağlantı gelene kadar bekle, denemeyi harcamadan tekrar aç
             if not network_up() and net_retries < 20:
                 net_retries += 1
@@ -611,10 +691,11 @@ class DeFactoScraper:
                 entry.update(vr.to_dict())
             routing.append(entry)
 
-        fq = flat_quality_of(imgs, classified)
+        site = {i: pic.get("site_perspective") for i, pic in enumerate(rec["pictures"])}
+        fq = flat_quality_of(imgs, classified, site)
         for i, q in fq.items():
             routing[i]["flat_quality"] = q
-        chosen = select_views(classified, fq)
+        chosen = select_views(classified, fq, site)
         images: Dict[str, str] = {}
         for name, idx in chosen.items():
             cv2.imwrite(str(out_dir / f"{name}.jpg"), imgs[idx], [cv2.IMWRITE_JPEG_QUALITY, 94])
@@ -675,7 +756,8 @@ def defacto_otonom_boru_hatti(url: str) -> Optional[Dict[str, object]]:
     if not classified:
         return None
 
-    chosen = select_views(classified, flat_quality_of(imgs, classified))
+    site = {i: pic.get("site_perspective") for i, pic in enumerate(rec["pictures"])}
+    chosen = select_views(classified, flat_quality_of(imgs, classified, site), site)
     plan = {
         "ref_image_path": ("olcu_ref.jpg", chosen.get("olcu_ref", chosen.get("on"))),
         "on_image_path": ("on.jpg", chosen.get("duz_on", chosen.get("on"))),

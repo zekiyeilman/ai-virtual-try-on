@@ -76,20 +76,50 @@ def model_photo_quality(lm, w: int, h: int, person: np.ndarray) -> Dict[str, flo
             "upright": round(upright, 3), "full_body": full, "wrists_over_torso": wrists_in}
 
 
-def flatlay_mask(image_bgr: np.ndarray, thresh: float = 28.0) -> np.ndarray:
-    """Düz zemin fotoğrafında kıyafet maskesi: kenar şeridinin medyan renginden Lab uzaklığı + en büyük bileşen
-    + iç boşluk doldurma (rembg'ye göre çok hızlı; düz zemin σ<15 olduğundan yeterli)."""
-    lab = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    b = max(4, int(0.02 * min(image_bgr.shape[:2])))
-    border = np.concatenate([lab[:b].reshape(-1, 3), lab[-b:].reshape(-1, 3),
-                             lab[:, :b].reshape(-1, 3), lab[:, -b:].reshape(-1, 3)])
-    dist = np.linalg.norm(lab - np.median(border, axis=0), axis=2)
-    m = cv2.morphologyEx((dist > thresh).astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    m = _largest(m).astype(np.uint8)
+FLATLAY_MASK_SIDE = 480   # GrabCut bu boyutta çalışır (~0,3 sn/görsel), maske asıl boyuta büyütülür
+
+
+def _fill_holes(m: np.ndarray) -> np.ndarray:
+    m = m.astype(np.uint8)
     filled = m.copy()
     ff = np.zeros((m.shape[0] + 2, m.shape[1] + 2), np.uint8)
     cv2.floodFill(filled, ff, (0, 0), 1)
     return (m | (1 - filled)) > 0
+
+
+def flatlay_mask(image_bgr: np.ndarray, thresh: float = 28.0) -> np.ndarray:
+    """Düz zemin fotoğrafında kıyafet maskesi.
+
+    Yalnız 'zeminden renk farkı' eşiği açık renkli kıyafette (krem zemin + krem/beyaz tişört) kıyafeti değil
+    yalnız gölge çizgisini buluyordu → düzgün görseller 'yamuk' sayılıp eleniyordu. Şimdi: renk farkı ∪ kenar
+    (Canny) çevresi → aday; kenar şeridi kesin zemin; GrabCut renk modelleriyle aday bölgeyi netleştirir."""
+    h, w = image_bgr.shape[:2]
+    s = min(1.0, FLATLAY_MASK_SIDE / max(h, w))
+    small = cv2.resize(image_bgr, (max(1, round(w * s)), max(1, round(h * s))), interpolation=cv2.INTER_AREA)
+    sh, sw = small.shape[:2]
+    lab = cv2.cvtColor(small, cv2.COLOR_BGR2LAB).astype(np.float32)
+    b = max(3, int(0.02 * min(sh, sw)))
+    border = np.concatenate([lab[:b].reshape(-1, 3), lab[-b:].reshape(-1, 3),
+                             lab[:, :b].reshape(-1, 3), lab[:, -b:].reshape(-1, 3)])
+    dist = np.linalg.norm(lab - np.median(border, axis=0), axis=2)
+    gray = cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (3, 3), 0)
+    edges = cv2.morphologyEx(cv2.Canny(gray, 10, 30), cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    cand = _fill_holes(_largest((edges > 0) | (dist > thresh)))
+    gc = np.full((sh, sw), cv2.GC_PR_BGD, np.uint8)
+    gc[cand] = cv2.GC_PR_FGD
+    gc[dist > thresh + 12] = cv2.GC_FGD
+    gc[:b], gc[-b:], gc[:, :b], gc[:, -b:] = cv2.GC_BGD, cv2.GC_BGD, cv2.GC_BGD, cv2.GC_BGD
+    if not np.isin(gc, (cv2.GC_FGD, cv2.GC_PR_FGD)).any():
+        return np.zeros((h, w), bool)
+    try:
+        cv2.grabCut(small, gc, None, np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64),
+                    4, cv2.GC_INIT_WITH_MASK)
+        m = np.isin(gc, (cv2.GC_FGD, cv2.GC_PR_FGD)).astype(np.uint8)
+    except cv2.error:   # tek renkli/boş görüntü: aday maskeye düş
+        m = cand.astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    m = _fill_holes(_largest(m)).astype(np.uint8)
+    return cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST) > 0
 
 
 FLAT_ROWS = (0.1, 0.3, 0.5, 0.7, 0.9)

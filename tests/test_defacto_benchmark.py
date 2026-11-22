@@ -154,6 +154,52 @@ def test_select_views_prefers_full_body_front_for_reference():
     assert select_views(res) == {"on": 1, "olcu_ref": 1, "arka": 2, "duz_on": 3}
 
 
+def test_flat_front_back_follow_site_label_not_quality():
+    """Hata (3523909): arka düz zemin daha yüksek kalite puanı alınca 'ön' diye kaydediliyordu."""
+    flat = ViewResult("flat_lay", False, 98.0, 2.0)
+    res = [(0, flat), (1, flat)]
+    site = {0: "Flat Ön (Flat Front)", 1: "Flat Arka (Flat Back)"}
+    assert select_views(res, {0: 0.6, 1: 0.9}, site) == {"duz_on": 0, "duz_arka": 1}
+    # etiketsizde site sırası korunur (ilk = ön), kalite sırayı değiştirmez
+    assert select_views(res, {0: 0.6, 1: 0.9}) == {"duz_on": 0, "duz_arka": 1}
+    # katlanmış/yamuk (MIN_QUALITY altı) ön seçilmez; arka yerinde kalır
+    assert select_views(res, {0: 0.1, 1: 0.9}, site) == {"duz_arka": 1}
+
+
+def test_site_label_overrides_classifier_for_model_views():
+    res = [(0, ViewResult("side", True, 90.0, 3.0)),    # site: üst ön crop → ön (yan değil)
+           (1, ViewResult("front", True, 80.0, 3.0)),   # site: arka boy → arka
+           (2, ViewResult("front", True, 95.0, 3.0)),   # site: ön boy → ölçüm referansı
+           (3, ViewResult("front", False, 99.0, 3.0))]  # site: detay → kullanılmaz
+    site = {0: "Üst Ön Crop (Upper Front Crop)", 1: "Arka Boy (Back Full-Body)",
+            2: "Ön Boy (Front Full-Body)", 3: "Detay (Detail / Close-up)"}
+    assert select_views(res, None, site) == {"on": 2, "arka": 1, "olcu_ref": 2}
+
+
+def test_site_view_parsing():
+    from vton.scraper.defacto import site_view
+    assert site_view("Flat Ön (Flat Front)") == ("flat_front", None)
+    assert site_view("Flat Arka (Flat Back)") == ("flat_back", None)
+    assert site_view("Üst Arka Crop (Upper Back Crop)") == ("back", False)
+    assert site_view("Ön Boy (Front Full-Body)") == ("front", True)
+    assert site_view("Yan Boy (Side Full Body)") == ("side", True)
+    assert site_view("Askı Çekimi (Hanger View)")[0] == "hanger"
+    assert site_view("Flat Detay (Flat Detail)")[0] == "detail"
+    assert site_view(None) == (None, None)
+
+
+def test_site_label_quirks_from_visual_audit():
+    flat = ViewResult("flat_lay", False, 98.0, 2.0)
+    # iki 'Flat Ön', hiç 'Flat Arka' yok → ilki ön, ikincisi arka
+    assert select_views([(0, flat), (1, flat)], {0: 0.9, 1: 0.9},
+                        {0: "Flat Ön (Flat Front)", 1: "Flat Ön (Flat Front)"}) == {"duz_on": 0, "duz_arka": 1}
+    # 'Askı' etiketli ama görselde düz zemin → kullanılır; mankenli görsele 'Askı' denmişse kullanılmaz
+    assert select_views([(0, flat), (1, flat)], {0: 0.9, 1: 0.9},
+                        {0: "Flat Ön (Flat Front)", 1: "Askı Çekimi (Hanger View)"}) == {"duz_on": 0, "duz_arka": 1}
+    assert select_views([(0, ViewResult("front", True, 90.0, 3.0))], None,
+                        {0: "Askı Çekimi (Hanger View)"}) == {}
+
+
 def test_run_widths_through_center():
     m = np.zeros((3, 20), bool)
     m[0, 5:15] = True          # merkezden geçen koşu: 10
