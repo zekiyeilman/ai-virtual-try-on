@@ -1818,6 +1818,17 @@ class AnatomicalMaskGenerator:
         old_u8 = np.where(target_old & (~protected_fg), 255, 0).astype(np.uint8)
         old_dil_u8 = cv2.dilate(old_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
         old_dil_u8 = np.where(protected_fg, 0, old_dil_u8).astype(np.uint8)
+
+        if cat in ("lower_body", "full_body"):
+            # Eski alt giysinin gövdedeki (kalça hizası üstü) kısmı vücuda oturur: silindiğinde arka plan rengiyle
+            # değil, hemen üstündeki gerçek tenle (karın) doldurulur. Aksi halde yeni kıyafetin belinden daha yüksek
+            # bir eski bel bandı (ör. yüksek bel tayt) duvar renginde "beyaz şerit" bırakır.
+            abdomen = np.isin(seg_map, [5, 6, 8]) & (grid_y < float(hip_mid[1])) & (fg_u8 > 0)
+            if np.any(abdomen):
+                abdomen = (cv2.dilate(abdomen.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))) > 0) & (fg_u8 > 0)
+                abdomen_rgb = self._extend_skin_down(user_f, seg_map, abdomen, skin_med_bgr)
+                bare_body_f = np.where(abdomen[..., None], abdomen_rgb, bare_body_f)
+                anatomical_body_mask = anatomical_body_mask | abdomen
         if cat == "upper_body":
             dress_keep_y = float(sh_mid[1] + torso_h * 0.28)
             old_dil_u8[grid_y > dress_keep_y] = np.where(
@@ -2580,9 +2591,49 @@ class AnatomicalMaskGenerator:
             # Mirror clean right hip onto handbag-occluded left hip
             g_rgb_mirror = g_rgb[:, ::-1, :]
             g_rgb = g_rgb * (1.0 - wc_alpha) + g_rgb_mirror * wc_alpha
-        bad_pixels = (~g_alpha_eroded) | (g_lum > 185.0)
+        # Koyu kumaşta parlak pikseller etiket/yansımadır; açık renkli kumaşta (beyaz jean) kumaşın kendisidir
+        dark_fabric = float(np.mean(fabric_med_bgr)) < 150.0
+        bad_pixels = (~g_alpha_eroded) | ((g_lum > 185.0) & dark_fabric)
         if np.any(bad_pixels):
             g_rgb[bad_pixels] = fabric_med_bgr
+            # Kıyafet içindeki delikler (kemer/etiket/el) düz renk yerine çevredeki dokuyla doldurulur
+            k_hull = max(9, int(min(gh, gw) * 0.06) | 1)
+            hull = cv2.morphologyEx(
+                g_alpha_eroded.astype(np.uint8), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_hull, k_hull))
+            ) > 0
+            holes = bad_pixels & hull
+            # Bel bandındaki delikler (kemer, kemer köprüsü) yatay dokudur: satır boyunca yanlardan doldurulur
+            band_rows = int(gh * 0.18)
+            cols_ok = np.sum(g_alpha_eroded, axis=0) > 10
+            if np.count_nonzero(cols_ok) > 10:
+                top_line = self._robust_waist_line(np.argmax(g_alpha_eroded, axis=0).astype(np.float32), cols_ok)
+                # delik: aynı satırda solunda ve sağında kumaş olan boşluk (paçanın belden geniş olduğu sütunlar değil)
+                kum_l = np.maximum.accumulate(g_alpha_eroded, axis=1)
+                kum_r = np.maximum.accumulate(g_alpha_eroded[:, ::-1], axis=1)[:, ::-1]
+                inside_top = (gy_grid >= top_line[None, :]) & kum_l & kum_r
+                top_holes = bad_pixels & inside_top & (gy_grid < band_rows)
+                if np.any(top_holes):
+                    valid_top = g_alpha_eroded[:band_rows] & ~top_holes[:band_rows]
+                    lin = self._fill_rows_horizontally(g_rgb[:band_rows], top_holes[:band_rows], valid_top)
+                    base = cv2.GaussianBlur(lin, (0, 0), 9.0)
+                    # doku: aynı kumaşın bacaktan alınmış gerçek yaması döşenir, renk geçişi yanlardan gelir
+                    ps = max(16, min(72, gw // 6, gh // 12))
+                    py0, px0 = int(gh * 0.45), int(gw * 0.62)
+                    if py0 + ps <= gh and px0 + ps <= gw and np.all(g_alpha_eroded[py0:py0 + ps, px0:px0 + ps]):
+                        patch = g_rgb[py0:py0 + ps, px0:px0 + ps]
+                        patch = np.concatenate([patch, patch[:, ::-1]], axis=1)  # dikişsiz döşeme
+                        patch = np.concatenate([patch, patch[::-1]], axis=0)
+                        tex = np.tile(patch, (band_rows // patch.shape[0] + 1, gw // patch.shape[1] + 1, 1))[:band_rows, :gw]
+                        filled = base + (tex - tex.mean(axis=(0, 1), keepdims=True))
+                    else:
+                        filled = lin
+                    g_rgb[:band_rows] = np.where(top_holes[:band_rows, :, None], filled, g_rgb[:band_rows])
+                    g_alpha_eroded = g_alpha_eroded | top_holes  # dolgu artık kumaş: bel çizgisi ve sınırlar onu görür
+                    holes &= ~top_holes
+            if np.any(holes):
+                g_rgb = cv2.inpaint(
+                    np.clip(g_rgb, 0, 255).astype(np.uint8), holes.astype(np.uint8) * 255, 7, cv2.INPAINT_TELEA
+                ).astype(np.float32)
 
         col_has_alpha = np.sum(g_alpha_eroded, axis=0) > 10
         col_top_y = np.where(col_has_alpha, np.argmax(g_alpha_eroded, axis=0), 0).astype(np.float32)
@@ -2595,7 +2646,7 @@ class AnatomicalMaskGenerator:
             waistband_reliable = (top_spread < 0.06) and (top_cover > 0.70)
         else:
             waistband_reliable = False
-        col_top_y = cv2.GaussianBlur(col_top_y.reshape(1, -1), (31, 1), 7.0).ravel()
+        col_top_y = self._robust_waist_line(col_top_y, col_has_alpha)
         col_top_y = np.clip(col_top_y, 0.0, gh * 0.12)
         level_map_y = col_top_y[None, :] + (gy_grid / max(float(gh - 1), 1.0)) * (float(gh - 1) - col_top_y[None, :])
         g_rgb = cv2.remap(g_rgb, gx_grid, level_map_y.astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
@@ -2621,6 +2672,7 @@ class AnatomicalMaskGenerator:
         src_knee_w = float(np.median(g_rleg_w[int(gh * 0.55) : int(gh * 0.68)])) if gh > 40 else 36.0
         src_hem_w = float(np.median(g_rleg_w[int(gh * 0.82) : int(gh * 0.94)])) if gh > 40 else 42.0
         src_flare_ratio = float(np.clip(src_hem_w / max(src_knee_w, 12.0), 0.88, 1.38))
+        src_legs = self._source_leg_geometry(g_alpha_leveled, np.mean(g_rgb, axis=2))
 
         row_has_g = np.sum(g_alpha_leveled, axis=1) > 6
         g_row_l = np.where(row_has_g, np.argmax(g_alpha_leveled, axis=1), int(gw * 0.14)).astype(np.float32)
@@ -2635,6 +2687,7 @@ class AnatomicalMaskGenerator:
 
         sub = scale_spec.sub_category
         fit_p = self.pants_fit_profile(scale_spec, is_side_profile=(orientation == "side"))
+        shoe_cover_y: Optional[float] = None  # bu satırın üstündeki ayakkabı kısmı paçanın arkasında kalır
 
         # Measure actual mannequin waist & hip contour half-width in photo
         lower_cloth_seg = np.isin(seg_map, [4, 5, 6, 7, 8, 12, 13])
@@ -2695,6 +2748,15 @@ class AnatomicalMaskGenerator:
                 anchor_y + torso_h * 1.70,
                 float(max(ank_L[1], ank_R[1]) + scale_spec.gravity_drop_px * 0.14 + len_step_px),
             )
+            if src_legs is not None and src_legs["ratio_hem"] >= 1.0:
+                # Geniş / İspanyol paça bileğe değil topuğa (zemine) kadar düşer ve ayakkabının üstünü örter
+                heel_y = float(max(coords[29, 1], coords[30, 1]))
+                if heel_y > y_hem_anatomical:
+                    s_len = float(np.clip((src_legs["ratio_hem"] - 0.95) / 0.30, 0.0, 1.0))
+                    ank_y = float(max(ank_L[1], ank_R[1]))
+                    y_hem_anatomical += s_len * (heel_y - y_hem_anatomical)
+                    if s_len > 0.0:
+                        shoe_cover_y = ank_y + 0.65 * (y_hem_anatomical - ank_y)
             if y_hem_anatomical >= float(h - 6):
                 # Photo is cropped above the ankles: extend pant legs cleanly through bottom frame
                 y_hem_draw = float(h + 8)
@@ -2746,6 +2808,14 @@ class AnatomicalMaskGenerator:
             straight_blend = float(fit_p["straight"]) * 0.15
             cx_L = (1.0 - straight_blend) * cx_L_raw + straight_blend * seam_L_x
             cx_R = (1.0 - straight_blend) * cx_R_raw + straight_blend * seam_R_x
+            if src_legs is not None:
+                # Geniş paça diz/bilek hizasını izlemez, kalçadan dikey düşer (kumaş ağırlığı)
+                s_hang = float(np.clip((src_legs["ratio_hem"] - 0.95) / 0.35, 0.0, 1.0)) * 0.85
+                if s_hang > 0.0:
+                    c_i = int(np.clip(round(anchor_23_24[1] + torso_h * 0.14), 0, h - 1))
+                    below_c = v_norm > crotch_v
+                    cx_L = np.where(below_c, (1.0 - s_hang) * cx_L + s_hang * float(cx_L[c_i]), cx_L)
+                    cx_R = np.where(below_c, (1.0 - s_hang) * cx_R + s_hang * float(cx_R[c_i]), cx_R)
             mid_legs = 0.5 * (cx_L + cx_R)
             sep_now = np.maximum(cx_R - cx_L, 12.0)
 
@@ -2760,6 +2830,11 @@ class AnatomicalMaskGenerator:
             hem_hw_out = max(anat_ankle_hw * r_hem, knee_hw_out * 0.78)
             if src_flare_ratio > 1.10:  # Ürün fotoğrafında İspanyol paça / bootcut algılandıysa koru
                 hem_hw_out = max(hem_hw_out, knee_hw_out * src_flare_ratio)
+            if src_legs is not None:
+                # Bacak biçimi kıyafetin kendi silüetinden: uyluk → diz → paça oranı korunur (geniş paça daralmaz).
+                # Vücut tabanlı genişlik alt sınırdır; dar paça vücudun içine girmez.
+                knee_hw_out = max(knee_hw_out, thigh_hw_out * src_legs["ratio_knee"])
+                hem_hw_out = max(hem_hw_out, thigh_hw_out * src_legs["ratio_hem"])
 
             # Single C1-continuous outer contour from waist (v=0) -> hip (v=hip_v) -> thigh (v=crotch_v) -> knee -> flare hem
             crotch_row_i = int(np.clip(round(y_crotch), 0, h - 1))
@@ -2869,6 +2944,28 @@ class AnatomicalMaskGenerator:
             pelvis_tex_w = np.clip(1.0 - (v_2d / max(crotch_v * 0.95, 0.18)), 0.0, 1.0) * (0.45 if waistband_reliable else 0.0)
             remapped_pants = remapped_pants * (1.0 - pelvis_tex_w[..., None]) + real_pelvis_rgb * pelvis_tex_w[..., None]
 
+            real_texture = src_legs is not None
+            if real_texture:
+                # Gerçek kıyafet dokusu (cep, kemer, dikiş, yıkama izi): kalça bölgesi kaynağın tam satırına, her bacak
+                # kaynağın kendi bacağına eşlenir; ağ (crotch) kaynakta ve hedefte aynı satıra hizalanır.
+                # alt kenarın son ~%1.5'i segmentasyon hâlesi taşır: paça kenarı onun hemen üstünden alınır
+                src_v = np.interp(v_norm, [0.0, crotch_v, 1.0], [0.0, src_legs["crotch_frac"], 0.985])
+                sy = np.clip(np.round(src_v * (gh - 1)).astype(np.int32), 0, gh - 1)
+                map_y_real = np.broadcast_to((src_v * float(gh - 1))[:, None], (h, w)).astype(np.float32)
+                p_l, p_r = g_row_l[sy][:, None], g_row_r[sy][:, None]
+                mx_pelvis = p_l + u_pelvis * np.maximum(p_r - p_l, 8.0)
+                L_l, L_r = src_legs["L_l"][sy][:, None], src_legs["L_r"][sy][:, None]
+                R_l, R_r = src_legs["R_l"][sy][:, None], src_legs["R_r"][sy][:, None]
+                mx_legs = np.where(
+                    grid_x >= mid_legs[:, None],
+                    R_l + u_right_leg * (R_r - R_l),
+                    L_l + u_left_leg * (L_r - L_l),
+                )
+                mx_real = np.where(grid_y > y_crotch, mx_legs, mx_pelvis).astype(np.float32)
+                remapped_pants = cv2.remap(
+                    g_rgb, mx_real, map_y_real, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+                )
+
             # 3D Cylindrical Shading + Studio Specular Sheen + Pressed Trouser Crease
             w_leg_blend = (0.5 - 0.5 * np.cos(np.pi * np.clip((v_norm - (crotch_v - 0.08)) / 0.16, 0.0, 1.0)))[:, None]
             u_cyl_pelvis = np.clip((u_pelvis - 0.5) * 2.0, -1.2, 1.2)
@@ -2890,6 +2987,8 @@ class AnatomicalMaskGenerator:
                 - (u_cyl_legs ** 2) * 11.0
             )
             additive_sheen = ((spec_pelvis * (1.0 - w_leg_blend) + spec_legs * w_leg_blend)[..., None]) * fab_tint
+            if real_texture:
+                additive_sheen = additive_sheen * 0.35  # gerçek fotoğraf zaten kendi ışığını taşır
 
             # Subtle knee & flare drape ripples
             flare_ripple = (
@@ -2911,7 +3010,8 @@ class AnatomicalMaskGenerator:
                 * (grid_y > y_crotch - 4.0)
                 * (grid_y <= y_hem_draw)
             )
-            seam_factor = (1.0 - 0.12 * wb_seam - 0.12 * fly_seam - 0.18 * inseam_crease)[..., None]
+            synth_seam = 0.0 if real_texture else 1.0  # gerçek dokuda bel/fermuar dikişi zaten var
+            seam_factor = (1.0 - synth_seam * (0.12 * wb_seam + 0.12 * fly_seam) - 0.18 * inseam_crease)[..., None]
             shaded_lower = np.clip(
                 (remapped_pants * cyl_shade + additive_sheen + flare_ripple) * seam_factor,
                 0.0,
@@ -3017,7 +3117,10 @@ class AnatomicalMaskGenerator:
         # 5. Anatomical Z-Index Subtraction (Preserve Foreground Hand, Fingers & Shoes!)
         z_masks = self.extract_anatomical_z_masks(user_bgr, seg_map, pose_landmarks, orientation=orientation)
         fg_cut = np.zeros((h, w), dtype=np.uint8)
-        fg_cut = cv2.bitwise_or(fg_cut, z_masks["shoes"])
+        shoes_u8 = z_masks["shoes"]
+        if shoe_cover_y is not None:
+            shoes_u8 = np.where(grid_y >= shoe_cover_y, shoes_u8, 0).astype(np.uint8)
+        fg_cut = cv2.bitwise_or(fg_cut, shoes_u8)
         if directives["carve_hands"]:
             fg_cut = cv2.bitwise_or(fg_cut, z_masks["hands"])
         if directives["carve_forearms"]:
@@ -3224,6 +3327,186 @@ class AnatomicalMaskGenerator:
     # -----------------------------------------------------------------------
     # IDM-VTON Diffusion Inputs (mask + person-init) per category
     # -----------------------------------------------------------------------
+    @staticmethod
+    def _robust_waist_line(col_top_y: np.ndarray, col_has: np.ndarray) -> np.ndarray:
+        """Kıyafetin üst kenarı (bel çizgisi) için sütun başına düzgün bir eğri (delikleri dışlayan).
+
+        Kemer/köprü delikleri, etiket boşluğu ya da el ile kapanmış sütunlarda ilk kumaş satırı gerçek belden
+        aşağıdadır: bunlar bel çizgisinde aşağı doğru çentiklerdir. 1B gri açma (min → max süzgeç, pencere
+        genişliğin %60'ı; etiket boşluğu genişliğin üçte birini bulabiliyor) bu çentikleri siler, belin genel
+        biçimini korur. Ham sütun üstleriyle düzleştirme satırları büker (kalçadaki kırışık izleri dalgalanır)."""
+        if np.count_nonzero(col_has) < 8:
+            return cv2.GaussianBlur(col_top_y.reshape(1, -1).astype(np.float32), (31, 1), 7.0).ravel()
+        ys = col_top_y[col_has].astype(np.float32)
+        big = float(ys.max())
+        row = np.where(col_has, col_top_y, big).astype(np.float32).reshape(1, -1)  # kıyafet dışı sütun süzgeci etkilemez
+        k = max(3, int(np.count_nonzero(col_has) * 0.60) | 1)
+        kernel = np.ones((1, k), np.uint8)
+        opened = cv2.dilate(cv2.erode(row, kernel, borderType=cv2.BORDER_REPLICATE), kernel, borderType=cv2.BORDER_REPLICATE)
+        line = cv2.GaussianBlur(opened, (0, 0), max(2.0, k / 8.0)).ravel()
+        return np.clip(line, float(ys.min()), big).astype(np.float32)
+
+    @staticmethod
+    def _fill_rows_horizontally(rgb: np.ndarray, holes: np.ndarray, valid: np.ndarray) -> np.ndarray:
+        """`holes` piksellerini aynı satırdaki en yakın sol/sağ geçerli pikselden doğrusal doldurur (vektörel)."""
+        hh, ww = holes.shape
+        idx = np.broadcast_to(np.arange(ww)[None, :], (hh, ww))
+        left = np.maximum.accumulate(np.where(valid, idx, -1), axis=1)
+        right = np.minimum.accumulate(np.where(valid, idx, ww)[:, ::-1], axis=1)[:, ::-1]
+        has_l, has_r = left >= 0, right < ww
+        rows = np.arange(hh)[:, None]
+        c_l = rgb[rows, np.clip(left, 0, ww - 1)]
+        c_r = rgb[rows, np.clip(right, 0, ww - 1)]
+        t = np.clip((idx - left) / np.maximum(right - left, 1), 0.0, 1.0)[..., None]
+        both = c_l * (1.0 - t) + c_r * t
+        fill = np.where((has_l & has_r)[..., None], both, np.where(has_l[..., None], c_l, c_r))
+        fill = cv2.GaussianBlur(fill.astype(np.float32), (1, 3), 0.8)
+        ok = holes & (has_l | has_r)
+        return np.where(ok[..., None], fill, rgb).astype(np.float32)
+
+    @staticmethod
+    def _source_leg_geometry(alpha: np.ndarray, lum: Optional[np.ndarray] = None) -> Optional[Dict[str, object]]:
+        """Düz/ön kıyafet görselinden iki bacağın satır bazlı sınırları, ağ yüksekliği ve bacak biçimi oranları.
+
+        Dönüş: `crotch_frac` (ağın görsel yüksekliğine oranı), `L_l/L_r/R_l/R_r` (her satırda sol/sağ bacağın
+        sınırları, px), `ratio_knee` / `ratio_hem` (diz / paça genişliği ÷ uyluk genişliği — geniş paçada ≥1,
+        dar paçada <1). Bacaklar ayrışmıyorsa (etek, üst üste binmiş bacaklar) None.
+
+        `lum` verilirse bacak arasındaki koyu arka plan şeridi (segmentasyonun kıyafete kattığı boşluk) kumaştan
+        ayrılır; aksi halde ağ olduğundan aşağıda bulunur ve iç bacak kenarına siyah şerit taşınır.
+        """
+        gh, gw = alpha.shape
+        if gh < 60 or gw < 30:
+            return None
+        if np.count_nonzero(alpha.any(axis=0)) < 20:
+            return None
+
+        def _row_span(r0: int, r1: int):
+            band = alpha[r0:max(r1, r0 + 1)]
+            has = band.any(axis=1)
+            if not np.any(has):
+                return 0.0, 0.0, 0.0
+            first = np.argmax(band, axis=1)
+            last = gw - 1 - np.argmax(band[:, ::-1], axis=1)
+            width = (last - first + 1).astype(np.float32)
+            fill = band.sum(axis=1) / np.maximum(width, 1.0)
+            centre = 0.5 * (first + last).astype(np.float32)
+            return float(np.median(width[has])), float(np.median(fill[has])), float(np.median(centre[has]))
+
+        # Bel bandı görünmüyorsa (üst giysi / el kapatıyor, kırpılmış fotoğraf) kaynak bütün bir pantolon değildir:
+        # bel satırları kalça genişliğinin çoğunu boydan boya, deliksiz kaplamalı (ortalanma kontrolü aşağıda)
+        top_w, top_fill, top_centre = _row_span(0, int(gh * 0.08))
+        hip_w, _, _ = _row_span(int(gh * 0.16), int(gh * 0.22))
+        if hip_w <= 0 or top_w / hip_w < 0.6 or top_fill < 0.75:
+            return None
+        low = alpha[int(gh * 0.68): int(gh * 0.96), :]
+        col_any = low.any(axis=0)
+        cols = np.where(col_any)[0]
+        if len(cols) < 20:
+            return None
+        span = np.arange(int(cols.min()), int(cols.max()) + 1)
+        gap = span[~col_any[span]]
+        gap = gap[(gap > gw * 0.30) & (gap < gw * 0.70)]
+        if len(gap) < 2:
+            return None
+        mid = int(round(float(np.mean(gap))))
+        # bel bandı bacak arası çizgisine ortalı olmalı; tek yanı kapanmış belde orta kayar
+        if abs(top_centre - mid) > 0.15 * top_w:
+            return None
+
+        # ağ boşluğu kumaşın içindedir: iki yanında (mid±14) kumaş olmalı (üst giysinin kapattığı boşluk ağ değildir)
+        flanked = alpha[:, max(0, mid - 14)] & alpha[:, min(gw - 1, mid + 14)]
+        centre_open = ~alpha[:, max(0, mid - 2): min(gw, mid + 3)].any(axis=1) & flanked
+        if lum is not None and np.any(alpha):
+            # Bacak arası koyu şerit: orta bantta (mid±8) art arda ≥%80 satırda çok koyu piksel varsa ağ oradadır
+            fabric_lum = float(np.median(lum[alpha]))
+            band = slice(max(0, mid - 8), min(gw, mid + 9))
+            band_vals = np.where(alpha[:, band], lum[:, band], 0.0)
+            gap_row = ((band_vals.min(axis=1) < fabric_lum * 0.40) & flanked).astype(np.float32)
+            run = np.convolve(gap_row, np.ones(21, dtype=np.float32) / 21.0, mode="full")[20:]  # [r, r+20] ortalaması
+            centre_open = centre_open | (run >= 0.8)
+        centre_open[: int(gh * 0.15)] = False
+        cand = np.where(centre_open)[0]
+        if not len(cand):
+            return None
+        crotch_frac = cand[0] / float(gh - 1)
+        if not 0.15 <= crotch_frac <= 0.50:  # gerçek pantolonda ağ boyun ~%20-45'indedir; dışı yanlış tespittir
+            return None
+        if lum is not None and np.any(alpha):
+            # ağın altında orta banttaki koyu pikseller arka plandır: iç bacak kenarı onların dışından ölçülür
+            gap_px = np.zeros_like(alpha)
+            gap_px[cand[0]:, max(0, mid - 12): min(gw, mid + 13)] = True
+            alpha = alpha & ~(gap_px & (lum < fabric_lum * 0.60))
+
+        ys = np.arange(gh, dtype=np.float32)
+
+        def _extents(half: np.ndarray, offset: int):
+            has = half.sum(axis=1) > 3
+            if has.sum() < gh * 0.3:
+                return None
+            l = np.argmax(half, axis=1).astype(np.float32) + offset
+            r = (half.shape[1] - 1 - np.argmax(half[:, ::-1], axis=1)).astype(np.float32) + offset
+            l = np.interp(ys, ys[has], l[has]).astype(np.float32)
+            r = np.interp(ys, ys[has], r[has]).astype(np.float32)
+            l = cv2.GaussianBlur(l.reshape(-1, 1), (1, 21), 5.0).ravel() + 3.0
+            r = cv2.GaussianBlur(r.reshape(-1, 1), (1, 21), 5.0).ravel() - 3.0
+            return l, np.maximum(r, l + 4.0), has
+
+        left = _extents(alpha[:, :mid], 0)
+        right = _extents(alpha[:, mid:], mid)
+        if left is None or right is None:
+            return None
+        legs_rows = slice(int(gh * (crotch_frac + 0.02)), int(gh * 0.95))
+        if min(left[2][legs_rows].mean(), right[2][legs_rows].mean()) < 0.7:
+            return None
+        width = 0.5 * ((left[1] - left[0]) + (right[1] - right[0]))
+
+        def _w(f0: float, f1: float) -> float:
+            return float(np.median(width[int(gh * f0): max(int(gh * f0) + 1, int(gh * f1))]))
+
+        thigh = max(_w(crotch_frac + 0.02, crotch_frac + 0.10), 4.0)
+        knee_f = crotch_frac + 0.45 * (0.95 - crotch_frac)
+        return {
+            "mid": mid,
+            "crotch_frac": crotch_frac,
+            "L_l": left[0], "L_r": left[1], "R_l": right[0], "R_r": right[1],
+            "ratio_knee": float(np.clip(_w(knee_f - 0.04, knee_f + 0.04) / thigh, 0.5, 1.6)),
+            "ratio_hem": float(np.clip(_w(0.86, 0.95) / thigh, 0.45, 1.8)),
+        }
+
+    @staticmethod
+    def _extend_skin_down(
+        user_f: np.ndarray, seg_map: np.ndarray, region: np.ndarray, skin_fallback: np.ndarray
+    ) -> np.ndarray:
+        """`region` içini her sütunda bölgenin hemen üstündeki gerçek ten rengiyle doldurur (vektörel).
+
+        Ten, etiketten değil renkten seçilir (SegFormer karın derisini çoğu zaman üst giysi/arka plan etiketler):
+        örnek, kişinin ortanca ten rengine yakın olmalı. Üstte ten yoksa (üst giysi / saç) komşu sütunlardan
+        enterpolasyon, o da yoksa `skin_fallback`.
+        """
+        h, w = region.shape
+        col_has = region.any(axis=0)
+        top = np.argmax(region, axis=0)
+        offs = np.arange(4, 18)
+        ys = np.clip(top[None, :] - offs[:, None], 0, h - 1)
+        xs = np.broadcast_to(np.arange(w)[None, :], ys.shape)
+        samp = user_f[ys, xs]
+        skin_like = np.linalg.norm(samp - skin_fallback[None, None, :], axis=2) < 60.0
+        valid = (col_has[None, :] & (top[None, :] - offs[:, None] >= 0) & ~region[ys, xs]
+                 & (seg_map[ys, xs] > 0) & skin_like)
+        cnt = valid.sum(axis=0)
+        col_rgb = (samp * valid[..., None]).sum(axis=0) / np.maximum(cnt, 1)[:, None]
+        good = cnt >= 3
+        xs_all = np.arange(w, dtype=np.float32)
+        if np.any(good):
+            col_rgb = np.stack([np.interp(xs_all, xs_all[good], col_rgb[good, c]) for c in range(3)], axis=1)
+        else:
+            col_rgb = np.broadcast_to(skin_fallback, (w, 3)).astype(np.float32)
+        col_rgb = cv2.GaussianBlur(col_rgb.astype(np.float32).reshape(1, w, 3), (31, 1), 6.0).reshape(w, 3)
+        rng = np.random.default_rng(91)
+        grain = cv2.GaussianBlur(rng.normal(0.0, 1.2, (h, w)).astype(np.float32), (3, 3), 0)[..., None]
+        return np.clip(np.broadcast_to(col_rgb[None, :, :], (h, w, 3)) + grain, 0.0, 255.0)
+
     @staticmethod
     def _inpaint_ghost_region(img_bgr: np.ndarray, ghost_u8: np.ndarray, scale: float = 0.30) -> np.ndarray:
         """Remove leftover old-garment pixels (ghosting) by inpainting them from their surroundings."""

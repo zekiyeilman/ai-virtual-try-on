@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 
 from .category_router import AsymmetricScaleSpec, CategoryRouter, get_global_models
-from .inference_api import render_with_idm_vton
+from .inference_api import is_catvton_server, render_with_catvton, render_with_idm_vton
 from .mask_generator import AnatomicalMaskGenerator
 from .models.ansur import Ansur3DTo2DConverter
 from .nodes.body_mesh import BodyMeshNode
@@ -1072,6 +1072,25 @@ class VTONEngine:
         render_status_msg = "Hızlı Mod (Anatomik Fotogerçekçi Vektörel + De-Clothing & Beden Uyarlaması)"
         if use_ai_render and hf_master_bgr is not None and not has_dedicated_gpu_url:
             render_status_msg = "✨ Hugging Face (yisol/IDM-VTON) HD AI Render Başarılı"
+        elif use_ai_render and has_dedicated_gpu_url and is_catvton_server(colab_url):
+            # CatVTON: maske içi difüzyonla yeniden çizilir (alt giyim / elbise dahil), beden silüeti bizim maskemiz
+            live_hd_success = render_with_catvton(
+                person_img_path=diffusion_person_path,
+                garment_img_path=garment_image_path,
+                mask_img_path=diffusion_mask_path,
+                output_path=hd_output_name,
+                server_url=colab_url,
+                fill_holes=(route.canonical_category == "lower_body"),
+            )
+            if live_hd_success:
+                cat_bgr = cv2.imread(hd_output_name)
+                # yalnız kıyafet bölgesi (+ kenar payı) alınır: yüz, el ve arka plan VAE yumuşamasından korunur
+                grow = cv2.dilate(diffusion_mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+                cv2.imwrite(hd_output_name, self._composite_diffusion_into_original(final_image, cat_bgr, grow, 15),
+                            [int(cv2.IMWRITE_JPEG_QUALITY), 97])
+                render_status_msg = "✨ CatVTON HD AI Render Başarılı (beden duyarlı maske)"
+            else:
+                render_status_msg = "⚠️ CatVTON sunucusuna ulaşılamadı; Anatomik Hibrit Motor kullanıldı."
         elif use_ai_render:
             try:
                 live_hd_success = render_with_idm_vton(

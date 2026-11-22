@@ -642,7 +642,8 @@ with gr.Blocks(title="VTON 360° Beden, Kalıp & Kumaş Duyarlı Sanal Kabin") a
                     use_ai_in = gr.Checkbox(value=True, label="🚀 Hugging Face (yisol/IDM-VTON) / Colab HD AI Render Kullan")
                     colab_url_in = gr.Textbox(
                         placeholder="https://xxxx.gradio.live (Colab T4 GPU adresinizi girin)",
-                        label="Colab API URL (boş bırakılırsa Hugging Face kullanılır)",
+                        label="Colab API URL — CatVTON (pantolon/elbise dahil, colab/catvton_server.ipynb) "
+                              "veya IDM-VTON sunucusu; boş bırakılırsa Hugging Face kullanılır",
                         visible=True,  # HD render varsayılan olarak açık; alan da başlangıçta görünmeli
                     )
 

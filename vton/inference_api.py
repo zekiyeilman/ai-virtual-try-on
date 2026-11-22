@@ -15,7 +15,7 @@ from __future__ import annotations
 import gc
 import os
 import shutil
-from typing import Optional
+from typing import Dict, Optional
 
 import cv2
 import numpy as np
@@ -32,6 +32,32 @@ IDM_SEED = 42                # fixed seed -> reproducible, stable results
 IDM_USE_AUTO_CROP = False    # we pass our own mask + full frame, never the crop/resize shortcut
 IDM_TARGET_WIDTH = 768
 IDM_TARGET_HEIGHT = 1024
+
+
+def letterbox_to_idm(img: np.ndarray, is_mask: bool = False):
+    """Görseli en-boy oranını koruyarak 768×1024'e sığdırır, kalan kenarı doldurur.
+
+    Doğrudan 768×1024'e germek kişiyi yatayda ~%12 genişletir (1696×2528 → 3:4): difüzyon kıyafeti şişmiş
+    bir bedene çizer. Kişi fotoğrafı kenar piksel tekrarıyla (stüdyo duvarı sürer), maske 0 ile doldurulur.
+    Dönüş: (768×1024 görsel, (x0, y0, w, h) içerik kutusu)."""
+    h, w = img.shape[:2]
+    s = min(IDM_TARGET_WIDTH / w, IDM_TARGET_HEIGHT / h)
+    nw, nh = max(1, int(round(w * s))), max(1, int(round(h * s)))
+    small = cv2.resize(img, (nw, nh), interpolation=cv2.INTER_NEAREST if is_mask else cv2.INTER_AREA)
+    x0, y0 = (IDM_TARGET_WIDTH - nw) // 2, (IDM_TARGET_HEIGHT - nh) // 2
+    border = cv2.BORDER_CONSTANT if is_mask else cv2.BORDER_REPLICATE
+    out = cv2.copyMakeBorder(small, y0, IDM_TARGET_HEIGHT - nh - y0, x0, IDM_TARGET_WIDTH - nw - x0, border, value=0)
+    return out, (x0, y0, nw, nh)
+
+
+def unletterbox_from_idm(result: np.ndarray, box) -> np.ndarray:
+    """`letterbox_to_idm` kutusunu difüzyon çıktısından geri kırpar (çıktı başka çözünürlükteyse ölçeklenir)."""
+    x0, y0, nw, nh = box
+    rh, rw = result.shape[:2]
+    sx, sy = rw / float(IDM_TARGET_WIDTH), rh / float(IDM_TARGET_HEIGHT)
+    xa, ya = int(round(x0 * sx)), int(round(y0 * sy))
+    xb, yb = min(rw, int(round((x0 + nw) * sx))), min(rh, int(round((y0 + nh) * sy)))
+    return result[ya:yb, xa:xb]
 
 
 # ---------------------------------------------------------------------------
@@ -735,10 +761,11 @@ def render_with_idm_vton(
         # Gradio ImageEditor 1-channel errors and HTTP payload disconnects on large 4MP+ images.
         upload_person_path = diffusion_person
         upload_mask_path = mask_img_path
+        lb_box = None  # en-boy korunarak sığdırıldıysa içerik kutusu (dönüşte kırpılır)
         try:
             p_bgr = cv2.imread(diffusion_person)
             if p_bgr is not None:
-                p_768 = cv2.resize(p_bgr, (IDM_TARGET_WIDTH, IDM_TARGET_HEIGHT), interpolation=cv2.INTER_AREA)
+                p_768, lb_box = letterbox_to_idm(p_bgr)
                 upload_person_path = output_path.replace(".jpg", "_api_person_768.jpg")
                 cv2.imwrite(upload_person_path, p_768, [int(cv2.IMWRITE_JPEG_QUALITY), 94])
 
@@ -749,7 +776,7 @@ def render_with_idm_vton(
                         m_gray = m_raw[:, :, 0]
                     else:
                         m_gray = m_raw
-                    m_768 = cv2.resize(m_gray, (IDM_TARGET_WIDTH, IDM_TARGET_HEIGHT), interpolation=cv2.INTER_NEAREST)
+                    m_768, _ = letterbox_to_idm(m_gray, is_mask=True)
                     m_bgr = cv2.cvtColor(np.where(m_768 > 127, 255, 0).astype(np.uint8), cv2.COLOR_GRAY2BGR)
                     upload_mask_path = output_path.replace(".jpg", "_api_mask_768.png")
                     cv2.imwrite(upload_mask_path, m_bgr)
@@ -772,6 +799,10 @@ def render_with_idm_vton(
 
         result_img_path = result[0] if isinstance(result, (list, tuple)) else result
         shutil.copy(result_img_path, output_path)
+        if lb_box is not None:
+            res_bgr = cv2.imread(output_path)
+            if res_bgr is not None:
+                cv2.imwrite(output_path, unletterbox_from_idm(res_bgr, lb_box), [int(cv2.IMWRITE_JPEG_QUALITY), 97])
         postprocess_hd_render(
             person_img_path=person_img_path,
             garment_img_path=garment_img_path,
@@ -789,4 +820,145 @@ def render_with_idm_vton(
         if not is_custom_colab:
             _HF_SPACE_COOLDOWN_UNTIL = time.time() + 180.0
         print(f"\n[ERROR] IDM-VTON API Hatası: {e}")
+        return False
+
+
+# ---------------------------------------------------------------------------
+# CatVTON (alt giyim / elbise / üst giyim) — colab/catvton_server.ipynb sunucusu
+# ---------------------------------------------------------------------------
+CATVTON_API_NAME = "/catvton_tryon"
+CATVTON_STEPS = 50       # CatVTON demo varsayılanı
+CATVTON_GUIDANCE = 2.5   # CatVTON demo varsayılanı (CFG doygunlukla ilişkili)
+CATVTON_SEED = 42
+_SERVER_KIND_CACHE: Dict[str, bool] = {}
+
+
+def is_catvton_server(url: str) -> bool:
+    """URL'deki Gradio sunucusu CatVTON uç noktasını (`/catvton_tryon`) sunuyor mu? (önbellekli)"""
+    url = (url or "").strip()
+    if not url:
+        return False
+    if url not in _SERVER_KIND_CACHE:
+        try:
+            from gradio_client import Client
+
+            api = Client(url, verbose=False).view_api(print_info=False, return_format="dict")
+            _SERVER_KIND_CACHE[url] = CATVTON_API_NAME in (api or {}).get("named_endpoints", {})
+        except Exception as e:  # bağlanamayan sunucu IDM yoluna bırakılır (orada da hata yönetimi var)
+            print(f"[CatVTON] Sunucu türü belirlenemedi ({e})")
+            return False
+    return _SERVER_KIND_CACHE[url]
+
+
+def fill_garment_holes(garment_img_path: str) -> str:
+    """Alt giyim kesimindeki boşlukları (kemer, kemer köprüsü, etiket, el) çevredeki kumaşla doldurur.
+
+    SegFormer kemeri kıyafetten ayırınca bel bandında şeffaf boşluk kalır; beyaz zemine konan görselde bu
+    boşluk beyaz bir kemer gibi görünür ve difüzyon modeli onu sadakatle çizer. Doldurulan boşluklar:
+    (1) kumaşın tamamen çevrelediği delikler, (2) üst bantta aynı satırda iki yanında kumaş olan ve bel
+    çizgisinin altında kalan boşluklar. Yalnız alt giyimde çağrılır (tişört yakası gerçek bir boşluktur).
+    Dönüş: doldurulmuş RGBA PNG yolu (boşluk yoksa giriş yolu)."""
+    from .mask_generator import AnatomicalMaskGenerator as AMG
+
+    img = cv2.imread(garment_img_path, cv2.IMREAD_UNCHANGED)
+    if img is None or img.ndim != 3 or img.shape[2] != 4:
+        return garment_img_path
+    h, w = img.shape[:2]
+    fabric = img[:, :, 3] > 127
+    if not np.any(fabric):
+        return garment_img_path
+    # (1) kapalı delikler: dışarıdan erişilemeyen boş pikseller
+    inv = (~fabric).astype(np.uint8)
+    ff = np.pad(inv, 1, constant_values=1)
+    cv2.floodFill(ff, None, (0, 0), 2)
+    holes = ff[1:-1, 1:-1] == 1
+    # (2) üst bant: bel çizgisinin altında, satırda iki yanı kumaş olan boşluk
+    band = int(h * 0.18)
+    cols_ok = fabric.sum(axis=0) > 10
+    if np.count_nonzero(cols_ok) > 10:
+        top_line = AMG._robust_waist_line(np.argmax(fabric, axis=0).astype(np.float32), cols_ok)
+        rows = np.arange(h, dtype=np.float32)[:, None]
+        below_line = (rows >= top_line[None, :]) & (rows < band)
+        # kemer kenarındaki yarı saydam / beyaz zemin bulaşmış pikseller de boşluk sayılır (koyu kumaşta)
+        lum = img[:, :, :3].astype(np.float32).mean(axis=2)
+        fab_lum = float(np.median(lum[fabric]))
+        bright = (lum > fab_lum + 80.0) if fab_lum < 150.0 else np.zeros_like(fabric)
+        partial = (img[:, :, 3] > 0) & (img[:, :, 3] < 250)
+        solid = fabric.copy()
+        for _ in range(3):  # her turda doldurulan alan kumaş sayılır: iç içe boşluklar da kapanır
+            kum_l = np.maximum.accumulate(solid, axis=1)
+            kum_r = np.maximum.accumulate(solid[:, ::-1], axis=1)[:, ::-1]
+            kum_u = np.maximum.accumulate(solid, axis=0)
+            kum_d = np.maximum.accumulate(solid[::-1], axis=0)[::-1]
+            in_band = ((kum_l & kum_r) | (kum_u & kum_d)) & below_line
+            top_holes = in_band & (~fabric | bright | partial)
+            top_holes = cv2.dilate(top_holes.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool) & in_band
+            if not np.any(top_holes & ~holes):
+                break
+            holes |= top_holes
+            solid = fabric | holes
+    if not np.any(holes):
+        return garment_img_path
+    bgr = img[:, :, :3].copy()
+    bgr[~fabric | holes] = np.median(bgr[fabric & ~holes], axis=0).astype(np.uint8)  # dış zemin kumaşa sızmasın
+    filled = cv2.inpaint(bgr, (holes.astype(np.uint8) * 255), 9, cv2.INPAINT_TELEA)
+    keep = fabric & ~holes
+    out = np.dstack([np.where(keep[..., None], img[:, :, :3], filled), np.where(fabric | holes, 255, 0).astype(np.uint8)])
+    path = os.path.splitext(garment_img_path)[0] + "_filled.png"
+    cv2.imwrite(path, out)
+    return path
+
+
+def render_with_catvton(
+    person_img_path: str,
+    garment_img_path: str,
+    mask_img_path: str,
+    output_path: str,
+    server_url: str,
+    fill_holes: bool = False,
+) -> bool:
+    """CatVTON ile maske içini yeniden çizer; çıktı kişi fotoğrafının boyutunda `output_path`'e yazılır.
+
+    Maske bizim beden/kalıp duyarlı silüetimizdir (beyaz = yeniden çizilecek alan): CatVTON kıyafeti bu
+    sınırın içine giydirir, böylece beden farkı korunur. Kişi görseli olarak eski kıyafeti silinmiş başlangıç
+    görüntüsü (`_dinit`) verilir. En-boy oranı korunarak 768×1024'e sığdırılır, dönüşte kırpılır."""
+    try:
+        from gradio_client import Client, handle_file
+    except ImportError:
+        print("[ERROR] gradio_client kütüphanesi bulunamadı.")
+        return False
+    person = cv2.imread(person_img_path)
+    mask = cv2.imread(mask_img_path, cv2.IMREAD_GRAYSCALE)
+    if person is None or mask is None:
+        print("[CatVTON] Kişi ya da maske görseli okunamadı.")
+        return False
+    h, w = person.shape[:2]
+    p_768, box = letterbox_to_idm(person)
+    m_768, _ = letterbox_to_idm(np.where(mask > 127, 255, 0).astype(np.uint8), is_mask=True)
+    base = os.path.splitext(output_path)[0]
+    p_path, m_path = base + "_cat_person.jpg", base + "_cat_mask.png"
+    cv2.imwrite(p_path, p_768, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    cv2.imwrite(m_path, m_768)
+    cloth_src = fill_garment_holes(garment_img_path) if fill_holes else garment_img_path
+    cloth_path = prepare_studio_garment_image(cloth_src)
+
+    try:
+        print(f"[CatVTON] Render servisine bağlanılıyor: {server_url}")
+        client = Client(server_url.strip(), verbose=False)
+        result = client.predict(
+            handle_file(p_path), handle_file(cloth_path), handle_file(m_path),
+            CATVTON_STEPS, CATVTON_GUIDANCE, CATVTON_SEED,
+            api_name=CATVTON_API_NAME,
+        )
+        res_path = result[0] if isinstance(result, (list, tuple)) else result
+        res = cv2.imread(res_path)
+        if res is None:
+            print("[CatVTON] Sunucu çıktısı okunamadı.")
+            return False
+        res = cv2.resize(unletterbox_from_idm(res, box), (w, h), interpolation=cv2.INTER_LANCZOS4)
+        cv2.imwrite(output_path, res, [int(cv2.IMWRITE_JPEG_QUALITY), 97])
+        print(f"[SUCCESS] CatVTON render tamamlandı -> {output_path}")
+        return True
+    except Exception as e:
+        print(f"[ERROR] CatVTON API hatası: {e}")
         return False
