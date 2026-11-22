@@ -25,7 +25,8 @@ from .scraper.defacto import DEFACTO_DATASET_DIR
 
 OUT_DIR = PROJECT_ROOT / "out" / "benchmark"
 CATEGORY_TR = {"upper_body": "Üst giyim", "lower_body": "Alt giyim", "full_body": "Elbise/Tulum"}
-METHOD_COLORS = {"physics": "#94a3b8", "ml": "#f59e0b", "anchor_nophoto": "#818cf8", "anchor_photo": "#4f46e5"}
+METHOD_COLORS = {"physics": "#94a3b8", "ml": "#f59e0b", "anchor_nophoto": "#818cf8", "anchor_photo": "#4f46e5",
+                 "anchor_emb": "#0d9488", "anchor_names": "#0891b2", "anchor_names_knn": "#059669"}
 METHOD_NAMES = {"physics": "Fizik (eski)", "ml": "ML düzeltme", "anchor_photo": "Çapa + Kademe (yeni)"}
 
 CSS = """

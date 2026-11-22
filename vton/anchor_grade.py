@@ -41,6 +41,31 @@ NUM_FEATURES = ["phys_anchor", "elastane_pct", "model_height", "model_chest", "m
                 "body_w_chest", "body_w_waist", "body_w_hip", "ex_main", "ex_chest", "ex_waist", "ex_hip",
                 "phys_flat_guess", "fl_w10", "fl_w30", "fl_w50", "fl_w70", "fl_w90", "fl_wmax", "fl_aspect",
                 "flat_quality"]
+# DINOv2 görsel gömme sütunları (photo_embed.py): ef_* düz zemin, em_* manken. Modelde PCA ile indirgenir.
+EMB_PREFIXES = ("ef_", "em_")
+EMB_PCA_DIM = 32
+
+# Ürün adındaki kalıp / boy kelimeleri (Türkçe harfler katlanmış: ı→i, ş→s …). Ad yoksa hepsi 0.
+NAME_KEYWORDS = {
+    "kw_wide": r"wide|genis paca|palazzo", "kw_crop": r"\bcrop", "kw_oversize": r"oversize|boyfriend|relax|rahat|bol kesim|loose",
+    "kw_slim": r"slim|dar kesim", "kw_skinny": r"skinny|tayt|legging", "kw_straight": r"straight|duz paca|regular",
+    "kw_mom": r"\bmom\b", "kw_flare": r"flare|ispanyol|bootcut", "kw_balloon": r"balloon|barrel|baggy",
+    "kw_culotte": r"culotte|kapri|capri", "kw_cigarette": r"sigaret|cigarette|carrot|havuc",
+    "kw_high_rise": r"yuksek bel|high rise|high waist", "kw_low_rise": r"dusuk bel|low rise",
+    "kw_mid_rise": r"orta bel|mid rise", "kw_mini": r"\bmini\b", "kw_midi": r"\bmidi\b", "kw_maxi": r"maxi|uzun elbise|uzun etek",
+    "kw_short_sleeve": r"kisa kollu|t-shirt|tisort", "kw_long_sleeve": r"uzun kollu", "kw_sleeveless": r"kolsuz|askili|atlet",
+    "kw_shorts": r"\bsort\b|bermuda", "kw_jogger": r"jogger|esofman", "kw_knit": r"triko|kazak|hirka",
+    "kw_shirt": r"gomlek", "kw_jacket": r"ceket|mont|kaban|blazer|trenc", "kw_tunic": r"tunik",
+}
+NAME_FEATURES = list(NAME_KEYWORDS)
+KNN_FEATURES = ["knn_anchor", "knn_resid", "knn_sim"]
+KNN_K = 10
+_FOLD = str.maketrans("ıİşŞçÇğĞüÜöÖ", "iissccgguuoo")
+
+
+def name_flags(name: object) -> Dict[str, float]:
+    t = str(name or "").translate(_FOLD).lower()
+    return {k: float(bool(re.search(p, t))) for k, p in NAME_KEYWORDS.items()}
 # Ölçü başına en ilgili fotoğraf ölçümü (tek sütunda: model ölçüler arası ortak örüntüyü daha kolay öğrenir)
 _MAIN_PHOTO = {("upper_body", "chest_width_cm"): "ph_w_040", ("upper_body", "length_cm"): "ph_length",
                ("lower_body", "waist_width_cm"): "ph_waist_w", ("lower_body", "hip_width_cm"): "ph_hip_w",
@@ -140,11 +165,16 @@ def build_frame(comparison_rows: Sequence[Dict[str, object]], gt_by_pid: Dict[st
         sys_w, pos_w = size_position(mg.get("worn_size_raw"))
         row = {"product_id": pid, "worn_system": sys_w, "worn_pos": pos_w,
                "model_height": mg.get("height_cm"), "model_chest": mg.get("chest_cm"),
-               "model_waist": mg.get("waist_cm"), "model_hip": mg.get("hip_cm")}
+               "model_waist": mg.get("waist_cm"), "model_hip": mg.get("hip_cm"),
+               **name_flags(gt.get("product_name"))}
         row.update({k: v for k, v in (photo_by_pid.get(pid) or {}).items()
-                    if k.startswith(("ph_", "fl_")) or k == "flat_quality"})
+                    if k.startswith(("ph_", "fl_") + EMB_PREFIXES) or k == "flat_quality"})
         meta.append(row)
-    df = df.merge(pd.DataFrame(meta), on="product_id", how="left")
+    meta_df = pd.DataFrame(meta)
+    emb = emb_columns(meta_df)
+    if emb:  # 768 sütun × ~60k satır: float32 ile bellek yarıya iner
+        meta_df[emb] = meta_df[emb].astype(np.float32)
+    df = df.merge(meta_df, on="product_id", how="left")
     for c in NUM_FEATURES:
         if c not in df:
             df[c] = np.nan
@@ -178,38 +208,125 @@ def is_photo_feature(col: str) -> bool:
     return col.startswith(("ph_", "ex_", "fl_")) or col in ("phys_flat_guess", "flat_quality")
 
 
+def emb_columns(df) -> List[str]:
+    """Çerçevedeki görsel gömme sütunları (sıralı)."""
+    return sorted(c for c in df.columns if str(c).startswith(EMB_PREFIXES))
+
+
 def _anchor_targets(df):
     """Ürün × ölçü başına çapa hedefi: mankenin bedenindeki gerçek ölçü (yoksa en yakın bedenden kademeyle)."""
     return df[df["delta"].notna()].copy()
 
 
-def _pipeline(num_cols: Sequence[str] = tuple(NUM_FEATURES)):
+def _pipeline(num_cols: Sequence[str] = tuple(NUM_FEATURES), emb_cols: Sequence[str] = ()):
     from sklearn.compose import ColumnTransformer
+    from sklearn.decomposition import PCA
     from sklearn.ensemble import HistGradientBoostingRegressor
+    from sklearn.impute import SimpleImputer
     from sklearn.pipeline import Pipeline
     from sklearn.preprocessing import OneHotEncoder
 
-    pre = ColumnTransformer([
+    parts = [
         ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), CAT_FEATURES),
         ("num", "passthrough", list(num_cols)),
-    ])
+    ]
+    if emb_cols:
+        # PCA yalnız eğitim katındaki ürünlerle kurulur (test ürünü sızmaz); eksik görsel = ortalama gömme
+        parts.append(("emb", Pipeline([("imp", SimpleImputer(strategy="mean")),
+                                       ("pca", PCA(n_components=EMB_PCA_DIM, random_state=0))]), list(emb_cols)))
+    pre = ColumnTransformer(parts)
     # Ayar: ürün bazlı CV ile seçildi (max_leaf_nodes=15, min_samples_leaf=20; derin ağaçlar az veride ezberliyor)
     return Pipeline([("pre", pre), ("reg", HistGradientBoostingRegressor(
         max_iter=600, learning_rate=0.03, max_depth=None, max_leaf_nodes=15, min_samples_leaf=20,
         l2_regularization=2.0, random_state=0))])
 
 
-def _fit_predict(train, test, grades, use_photo: bool = True):
+def _product_embeddings(df) -> Tuple[List[str], np.ndarray]:
+    """Ürün başına tek gömme: [düz zemin ‖ manken], eksik parça 0, L2 normalize. Gömme yoksa sıfır vektör."""
+    cols = emb_columns(df)
+    first = df.drop_duplicates("product_id")
+    pids = first["product_id"].astype(str).tolist()
+    if not cols:
+        return pids, np.zeros((len(pids), 1), np.float32)
+    E = np.nan_to_num(first[cols].to_numpy(np.float32), nan=0.0)
+    return pids, E / np.maximum(np.linalg.norm(E, axis=1, keepdims=True), 1e-6)
+
+
+def knn_table(train_rows, grades):
+    """Komşu tablosu: (kategori, ölçü, ürün) başına gözlenen çapa ve (çapa − fizik çapası) — yalnız verilen
+    eğitim satırlarından. Çalışma anında modelle birlikte kaydedilir."""
+    tr = train_rows[train_rows["delta"].notna()]
+    g = np.array([grade_of(grades, c, m, s) for c, m, s in zip(tr["category"], tr["measure"], tr["system"])])
+    tr = tr.assign(anchor_obs=tr["gt_cm"].to_numpy(float) - g * tr["delta"].to_numpy(float))
+    tr = tr.assign(resid=tr["anchor_obs"] - tr["phys_anchor"])
+    pm = tr.groupby(["category", "measure", "product_id"], as_index=False)[["anchor_obs", "resid"]].mean()
+    pm["product_id"] = pm["product_id"].astype(str)
+    return pm
+
+
+def knn_features(rows, train_rows, grades, emb_pids: Sequence[str], E: np.ndarray, k: int = KNN_K):
+    """Görüntüce en benzer k EĞİTİM ürününün (aynı kategori + ölçü) gözlenen çapası → rows için öznitelik.
+
+    - knn_anchor: benzerlik ağırlıklı çapa ortalaması (cm); knn_resid: komşuların (çapa − fizik çapası) ortalaması;
+      knn_sim: ilk k benzerliğin ortalaması (güven). Ürünün kendisi komşu sayılmaz (eğitim satırlarında da):
+      böylece öznitelik hiçbir zaman ürünün kendi gerçek ölçüsünü içermez. Ağırlık = max(benzerlik, 0)^4.
+    Dönüş: rows ile aynı sırada (n, 3) dizi."""
+    return knn_lookup(rows, knn_table(train_rows, grades), emb_pids, E, k)
+
+
+def knn_lookup(rows, pm, emb_pids: Sequence[str], E: np.ndarray, k: int = KNN_K,
+               query_E: Optional[Dict[str, np.ndarray]] = None):
+    """`knn_features`'ın sorgu kısmı. query_E: eğitimde olmayan ürünlerin gömmesi (çalışma anı: {"__query__": v})."""
+    idx = {p: i for i, p in enumerate(emb_pids)}
+    query_E = query_E or {}
+
+    def q_vec(p):
+        return query_E[p] if p in query_E else (E[idx[p]] if p in idx else None)
+
+    out = np.full((len(rows), 3), np.nan, np.float32)
+    rows_pid = rows["product_id"].astype(str).to_numpy()
+    for (cat, meas), grp in pm.groupby(["category", "measure"]):
+        sel = np.where((rows["category"].to_numpy() == cat) & (rows["measure"].to_numpy() == meas))[0]
+        if not len(sel) or len(grp) < 3:
+            continue
+        t_pids = grp["product_id"].astype(str).to_numpy()
+        t_ok = np.array([p in idx for p in t_pids])
+        t_pids, a, r = t_pids[t_ok], grp["anchor_obs"].to_numpy(float)[t_ok], grp["resid"].to_numpy(float)[t_ok]
+        if len(t_pids) < 3:
+            continue
+        ET = E[[idx[p] for p in t_pids]].astype(np.float32)
+        q_pids = np.array([p for p in np.unique(rows_pid[sel]) if q_vec(p) is not None])
+        if not len(q_pids):
+            continue
+        S = np.stack([q_vec(p) for p in q_pids]).astype(np.float32) @ ET.T
+        S[q_pids[:, None] == t_pids[None, :]] = -np.inf          # kendisi komşu değil
+        kk = min(k, len(t_pids) - 1)
+        top = np.argpartition(-S, kk - 1, axis=1)[:, :kk]
+        s_top = np.take_along_axis(S, top, axis=1)
+        w = np.clip(np.where(np.isfinite(s_top), s_top, 0.0), 0.0, None) ** 4 + 1e-9
+        feat = np.stack([(w * a[top]).sum(1) / w.sum(1), (w * r[top]).sum(1) / w.sum(1),
+                         np.where(np.isfinite(s_top), s_top, np.nan).mean(1)], axis=1)
+        q_idx = {p: i for i, p in enumerate(q_pids)}
+        for j in sel:
+            qi = q_idx.get(rows_pid[j])
+            if qi is not None:
+                out[j] = feat[qi]
+    return out
+
+
+def _fit_predict(train, test, grades, use_photo: bool = True, use_emb: bool = False, extra: Sequence[str] = ()):
     """Çapa modelini train'deki (ürün, ölçü) çapalarına göre eğitir; test satırlarını çapa + kademe ile tahmin eder.
     Eğitim hedefi: her satırın gerçek değerinden kademeyle mankenin bedenine geri taşınmış 'gözlenen çapa'
-    (tüm bedenler çapayı ayrı ayrı gözler → gürültü ortalanır)."""
-    cols = NUM_FEATURES if use_photo else [c for c in NUM_FEATURES if not is_photo_feature(c)]
+    (tüm bedenler çapayı ayrı ayrı gözler → gürültü ortalanır). use_emb: DINOv2 gömmeleri (PCA) de eklenir;
+    extra: ek sayısal sütunlar (ad kelimeleri, benzer ürün öznitelikleri)."""
+    cols = (NUM_FEATURES if use_photo else [c for c in NUM_FEATURES if not is_photo_feature(c)]) + list(extra)
+    emb = emb_columns(train) if use_emb else []
     tr = train[train["delta"].notna()].copy()
     g_tr = np.array([grade_of(grades, c, m, s) for c, m, s in zip(tr["category"], tr["measure"], tr["system"])])
     tr["anchor_obs"] = tr["gt_cm"] - g_tr * tr["delta"]
-    model = _pipeline(cols)
-    model.fit(tr[CAT_FEATURES + cols], tr["anchor_obs"].to_numpy(float))
-    anchor = model.predict(test[CAT_FEATURES + cols])
+    model = _pipeline(cols, emb)
+    model.fit(tr[CAT_FEATURES + cols + emb], tr["anchor_obs"].to_numpy(float))
+    anchor = model.predict(test[CAT_FEATURES + cols + emb])
     g_te = np.array([grade_of(grades, c, m, s) for c, m, s in zip(test["category"], test["measure"], test["system"])])
     delta = test["delta"].to_numpy(float)
     # farklı beden sistemi: fizik adımı farkını kullan
@@ -224,13 +341,27 @@ def evaluate_and_train(df, model_path: Path = MODEL_PATH, n_splits: int = 5) -> 
 
     groups = df["product_id"].to_numpy()
     cv = GroupKFold(n_splits=min(n_splits, df["product_id"].nunique()))
-    preds = {"photo": np.full(len(df), np.nan), "nophoto": np.full(len(df), np.nan)}
+    has_emb = bool(emb_columns(df))
+    # (anahtar, fotoğraf, gömme-PCA, ek sütunlar)
+    variants = [("photo", True, False, ()), ("nophoto", False, False, ())]
+    if has_emb:
+        variants.append(("emb", True, True, ()))
+    variants.append(("names", True, False, tuple(NAME_FEATURES)))
+    if has_emb:
+        variants.append(("names_knn", True, False, tuple(NAME_FEATURES + KNN_FEATURES)))
+    emb_pids, E = _product_embeddings(df)
+    preds = {v[0]: np.full(len(df), np.nan) for v in variants}
     for tr, te in cv.split(df, groups=groups):
         grades = learn_grades(df.iloc[tr])
-        for key, use in (("photo", True), ("nophoto", False)):
-            p, _ = _fit_predict(df.iloc[tr], df.iloc[te], grades, use_photo=use)
+        d_tr, d_te = df.iloc[tr].copy(), df.iloc[te].copy()
+        if has_emb:  # yalnız eğitim katındaki ürünlerin gerçek ölçüleriyle; ürün kendisini komşu saymaz
+            d_tr[KNN_FEATURES] = knn_features(d_tr, d_tr, grades, emb_pids, E)
+            d_te[KNN_FEATURES] = knn_features(d_te, d_tr, grades, emb_pids, E)
+        for key, use, use_emb, extra in variants:
+            p, _ = _fit_predict(d_tr, d_te, grades, use_photo=use, use_emb=use_emb, extra=extra)
             preds[key][te] = p
-    recs = df.assign(ag_photo=preds["photo"], ag_nophoto=preds["nophoto"]).to_dict("records")
+    small = df[[c for c in df.columns if not str(c).startswith(EMB_PREFIXES)]]
+    recs = small.assign(**{f"ag_{k}": v for k, v in preds.items()}).to_dict("records")
     report = {
         "ok": True,
         "n_products": int(df["product_id"].nunique()), "n_rows": int(len(df)), "cv_folds": cv.get_n_splits(),
@@ -241,11 +372,27 @@ def evaluate_and_train(df, model_path: Path = MODEL_PATH, n_splits: int = 5) -> 
         "by_measure_physics": grouped_accuracy(recs, ("category", "measure"), "pred_cm"),
         "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    for key in ("emb", "names", "names_knn"):
+        if key in preds:
+            report[f"anchor_grade_{key}"] = accuracy_summary(recs, f"ag_{key}")
+            report[f"by_measure_{key}"] = grouped_accuracy(recs, ("category", "measure"), f"ag_{key}")
+    # Uygulamaya giden model: gömme varsa "fotoğraflı + ürün adı + benzer ürünler" (CV'de en iyisi), yoksa fotoğraflı.
+    # Benzer ürün araması için eğitim ürünlerinin gömmeleri ve çapa tablosu modelle birlikte kaydedilir.
     grades = learn_grades(df)
-    _, final = _fit_predict(df, df.head(1), grades, use_photo=True)
+    bundle_extra: Dict[str, object] = {"deployed": "photo", "extra": []}
+    if has_emb:
+        full = df.copy()
+        full[KNN_FEATURES] = knn_features(full, full, grades, emb_pids, E)   # ürün kendisini komşu saymaz
+        _, final = _fit_predict(full, full.head(1), grades, use_photo=True, extra=NAME_FEATURES + KNN_FEATURES)
+        bundle_extra = {"deployed": "names_knn", "extra": NAME_FEATURES + KNN_FEATURES,
+                        "knn": {"pids": list(emb_pids), "E": E.astype(np.float16), "pm": knn_table(df, grades)}}
+    else:
+        _, final = _fit_predict(df, df.head(1), grades, use_photo=True)
+    report["deployed"] = bundle_extra["deployed"]
     model_path.parent.mkdir(parents=True, exist_ok=True)
     phys_slope = {k: float(v) for k, v in df.groupby(["category", "measure"])["phys_slope"].first().items()}
-    joblib.dump({"pipeline": final, "grades": grades, "phys_slope": phys_slope, "report": report}, model_path)
+    joblib.dump({"pipeline": final, "grades": grades, "phys_slope": phys_slope, "report": report, **bundle_extra},
+                model_path)
     report["model_path"] = str(model_path)
     report["oof"] = preds
     return report
@@ -257,6 +404,18 @@ class AnchorGradeModel:
     def __init__(self, bundle: dict):
         self.pipeline, self.grades, self.report = bundle["pipeline"], bundle["grades"], bundle.get("report", {})
         self.phys_slope = bundle.get("phys_slope", {})
+        self.deployed = bundle.get("deployed", "photo")
+        self.extra: List[str] = list(bundle.get("extra", []))
+        self.knn = bundle.get("knn")
+
+    @property
+    def uses_embedding(self) -> bool:
+        return self.knn is not None
+
+    @property
+    def cv_report(self) -> Dict[str, object]:
+        """Uygulamadaki çeşidin çapraz doğrulama özeti (arayüz açıklaması için)."""
+        return self.report.get(f"anchor_grade_{self.deployed}") or self.report.get("anchor_grade_photo", {})
 
     @classmethod
     def load(cls, path: Path = MODEL_PATH) -> Optional["AnchorGradeModel"]:
@@ -265,14 +424,18 @@ class AnchorGradeModel:
         return cls(joblib.load(path)) if Path(path).exists() else None
 
     def predict(self, base: Dict[str, object], photo: Dict[str, object], measures: Dict[str, float],
-                size_delta: float) -> Dict[str, float]:
+                size_delta: float, product_name: Optional[str] = None,
+                embedding: Optional[np.ndarray] = None) -> Dict[str, float]:
         """base: category, sub_category, fit_type, gender, elastane_pct, model_* ; photo: ph_* öznitelikleri;
-        measures: ölçü → mankenin bedenindeki fizik tahmini (phys_anchor); size_delta: seçilen − manken (harf adımı)."""
+        measures: ölçü → mankenin bedenindeki fizik tahmini (phys_anchor); size_delta: seçilen − manken (harf adımı).
+        product_name: ürün adı (kalıp/boy kelimeleri; yoksa 0). embedding: ürünün gömmesi (`photo_embed.product_vector`;
+        yoksa benzer ürün öznitelikleri boş kalır, model eksik değerle çalışır)."""
         import pandas as pd
 
         rows = []
         for measure, phys in measures.items():
-            r = {**{c: np.nan for c in NUM_FEATURES}, **base, **photo, "measure": measure, "phys_anchor": phys}
+            r = {**{c: np.nan for c in NUM_FEATURES}, **base, **photo, "measure": measure, "phys_anchor": phys,
+                 "product_id": "__query__", **name_flags(product_name)}
             r["ph_main"] = photo.get(_MAIN_PHOTO.get((base.get("category"), measure), ""), np.nan)
             rows.append(r)
         X = pd.DataFrame(rows)
@@ -283,7 +446,12 @@ class AnchorGradeModel:
         X = add_body_excess(X)
         for c in CAT_FEATURES:
             X[c] = X[c].fillna("bilinmiyor").astype(str)
-        anchor = self.pipeline.predict(X[CAT_FEATURES + NUM_FEATURES])
+        if self.knn is not None:
+            X[KNN_FEATURES] = np.nan
+            if embedding is not None:
+                X[KNN_FEATURES] = knn_lookup(X, self.knn["pm"], self.knn["pids"], self.knn["E"],
+                                             query_E={"__query__": np.asarray(embedding, np.float32)})
+        anchor = self.pipeline.predict(X[CAT_FEATURES + NUM_FEATURES + self.extra])
         out = {}
         for (measure, _), a in zip(measures.items(), anchor):
             g = grade_of(self.grades, str(base.get("category")), measure, "alpha")

@@ -111,6 +111,14 @@ def _flat_features(folder: str, stamp: float) -> Dict[str, float]:
     return best
 
 
+@lru_cache(maxsize=8)
+def _product_embedding(folder: str, stamp: float):
+    """Ürün klasörünün DINOv2 vektörü (benzer ürün araması için); görsel değişince tazelenir."""
+    from .photo_embed import product_vector
+
+    return product_vector(folder)
+
+
 # Birden çok ürün etiketi aynı sistem bedenine düştüğünde tercih edilen standart etiket (EU kadın / harf)
 _PREFERRED_LABEL = {"XS": ("XS", "34"), "S": ("S", "36"), "M": ("M", "38"), "L": ("L", "40"),
                     "XL": ("XL", "42"), "XXL": ("XXL", "2XL", "44")}
@@ -165,9 +173,10 @@ class GarmentDimsResolver:
         if self.size_table:
             parts.append(f"{SOURCE_TABLE} ({self.product_name or 'ürün'}, {len(self.size_table)} beden)")
         if self.anchor_ready:
-            rep = (self.anchor.report or {}).get("anchor_grade_photo", {})
+            rep = getattr(self.anchor, "cv_report", None) or (self.anchor.report or {}).get("anchor_grade_photo", {})
+            extra = ", ürün adı + benzer ürünler" if getattr(self.anchor, "uses_embedding", False) else ""
             parts.append(f"{SOURCE_ANCHOR} (CV ±%5 isabet %{rep.get('hit5_pct', '?')}"
-                         f"{', fotoğraflı' if self.ref_photo else ''})")
+                         f"{', fotoğraflı' if self.ref_photo else ''}{extra})")
         if self.model is not None:
             rep = self.model.report or {}
             after = rep.get("after", {})
@@ -199,6 +208,7 @@ class GarmentDimsResolver:
                                         self.model_meta.get("height_cm"), cat)
             except Exception as e:  # fotoğraf ölçümü başarısızsa fotoğrafsız çapa
                 print(f"[GarmentDims] Fotoğraf ölçümü atlandı: {e}")
+        embedding = None
         if self.ref_photo:
             folder = Path(self.ref_photo).parent
             stamp = max((p.stat().st_mtime for p in folder.glob("*.jpg")), default=0.0)
@@ -206,12 +216,18 @@ class GarmentDimsResolver:
                 photo.update(_flat_features(str(folder), stamp))
             except Exception as e:
                 print(f"[GarmentDims] Düz zemin biçimi atlandı: {e}")
+            if getattr(self.anchor, "uses_embedding", False):
+                try:
+                    embedding = _product_embedding(str(folder), stamp)
+                except Exception as e:  # gömme başarısızsa benzer ürün öznitelikleri boş kalır
+                    print(f"[GarmentDims] Görsel gömme atlandı: {e}")
         base = {"category": cat, "sub_category": route.sub_category, "fit_type": fit,
                 "gender": "Erkek" if "erkek" in str(gender).lower() else "Kadın",
                 "elastane_pct": float(self.elastane if self.elastane is not None else elastane_from_stretch(fabric_stretch)),
                 "model_height": self.model_meta.get("height_cm"), "model_chest": self.model_meta.get("chest_cm"),
                 "model_waist": self.model_meta.get("waist_cm"), "model_hip": self.model_meta.get("hip_cm")}
-        pred = self.anchor.predict(base, photo, phys_at_worn, delta)
+        pred = self.anchor.predict(base, photo, phys_at_worn, delta, product_name=self.product_name,
+                                   embedding=embedding)
         out = {}
         for k in keys:
             v = pred.get(FLAT_OF[k])

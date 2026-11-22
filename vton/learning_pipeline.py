@@ -28,7 +28,9 @@ def _comparisons():
     return pd.read_csv(p).to_dict("records") if p.exists() else []
 
 
-def train_all(progress: Optional[Callable[[float, str], None]] = None) -> Dict[str, object]:
+def train_all(progress: Optional[Callable[[float, str], None]] = None,
+              use_embeddings: bool = True) -> Dict[str, object]:
+    """use_embeddings: DINOv2 görsel gömmeleriyle ek bir Çapa + Kademe çeşidi de ölçülür (karşılaştırma satırı)."""
     import pandas as pd
 
     from .anchor_grade import build_frame, evaluate_and_train
@@ -48,6 +50,13 @@ def train_all(progress: Optional[Callable[[float, str], None]] = None) -> Dict[s
     feats = build_all(progress=lambda i, n, pid: say(0.15 + 0.6 * i / max(n, 1), f"Fotoğraf ölçümü {i}/{n}"))
     feats["product_id"] = feats["product_id"].astype(str)
     photo = {r["product_id"]: r for r in feats.to_dict("records")}
+    if use_embeddings:
+        from .photo_embed import build_all_embeddings
+
+        say(0.76, "Görsel gömme (DINOv2, yalnız yeni ürünler)…")
+        emb = build_all_embeddings(progress=lambda i, n, pid: say(0.76 + 0.03 * i / max(n, 1), f"Görsel gömme {i}/{n}"))
+        for r in emb.to_dict("records"):
+            photo.setdefault(str(r.pop("product_id")), {}).update(r)
     gts = {}
     for f in Path(DEFACTO_DATASET_DIR).glob("*/ground_truth.json"):
         gts[f.parent.name] = json.loads(f.read_text(encoding="utf-8"))
@@ -69,11 +78,16 @@ def train_all(progress: Optional[Callable[[float, str], None]] = None) -> Dict[s
             {"key": "ml", "name": "ML düzeltme", **(ml.get("after") or {})},
             {"key": "anchor_nophoto", "name": "Çapa + Kademe (fotoğrafsız)", **ag["anchor_grade_nophoto"]},
             {"key": "anchor_photo", "name": "Çapa + Kademe (fotoğraflı)", **ag["anchor_grade_photo"]},
-        ],
+        ] + [{"key": f"anchor_{k}", "name": name, **ag[f"anchor_grade_{k}"]}
+             for k, name in (("emb", "Çapa + Kademe (fotoğraflı + görsel gömme)"),
+                             ("names", "Çapa + Kademe (fotoğraflı + ürün adı)"),
+                             ("names_knn", "Çapa + Kademe (fotoğraflı + ürün adı + benzer ürünler)"))
+             if f"anchor_grade_{k}" in ag],
         "by_measure": {
             "physics": ag["by_measure_physics"],
             "ml": ml.get("by_measure_after") or [],
             "anchor_photo": ag["by_measure_photo"],
+            **{f"anchor_{k}": ag[f"by_measure_{k}"] for k in ("emb", "names", "names_knn") if f"by_measure_{k}" in ag},
         },
         "trained_at": ag["trained_at"],
     }
