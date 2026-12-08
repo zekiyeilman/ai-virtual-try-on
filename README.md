@@ -2,39 +2,22 @@
 
 3B vücut haritalama, segmentasyon, ANSUR tabanlı ölçeklendirme ve ısı haritası (darlık/bolluk) analizi yapan modüler bir Virtual Try-On pipeline'ı.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/zekiyeilman/VTON/blob/main/colab_run.ipynb)
-
 ---
 
-## 🚀 Google Colab
+## 🚀 HD render için ücretsiz GPU sunucusu (Kaggle)
 
-En kolayı: yukarıdaki **Open in Colab** rozetine tıklayıp hücreleri sırayla çalıştırın.
+HD AI render (CatVTON + çok açılı MV-VTON) Kaggle'ın ücretsiz T4 GPU'sunda çalışır:
 
-Kendi notebook'unuzda kullanmak için:
+1. Kaggle'da *Create → New Notebook* → **File → Import Notebook** → `colab/kaggle_vton_server.ipynb`
+2. *Session options*: **GPU T4 x2**, **Internet On** (telefon doğrulaması gerekir). Defteri **Private** bırakın.
+3. **Run All** → son hücrenin yazdığı `https://....gradio.live` adresini uygulamadaki GPU sunucu adresi alanına yapıştırın.
+4. İş bitince **Stop Session** (haftalık GPU kotası ≈30 saat).
 
-```python
-!git clone https://github.com/zekiyeilman/VTON.git /content/VTON
-%cd /content/VTON
-!pip install -q -e .
-
-import sys; sys.path.insert(0, "/content/VTON")
-
-from vton import VTONEngine, SegFormerNode, Ansur3DTo2DConverter
-from vton.scraper import vton_otonom_boru_hatti
-from vton.paths import goruntu
-```
-
-Arayüzü public link ile açmak için:
-
-```python
-import app
-app.demo.launch(share=True, debug=True)
-```
+Defter tek kaynaktan üretilir: `python colab/kaggle/build_notebook.py` (defteri elle düzenlemeyin).
 
 > [!NOTE]
-> - Repo **private** ise Colab Secrets'a `GITHUB_TOKEN` (fine-grained, sadece bu repo, Contents: Read-only) ekleyin; notebook klonlarken onu kullanır. Elle klonlarken: `!git clone https://<TOKEN>@github.com/zekiyeilman/VTON.git /content/VTON`
-> - HD render için Hugging Face token'ını Colab **Secrets** bölümüne `HF_TOKEN` olarak ekleyin. Token'ı koda yazmayın.
-> - "Linkten veri çek" özelliği Colab'de headless Chrome kullanır; notebook'taki 4. hücre Chrome'u kurar.
+> - Hugging Face token'ı isteğe bağlıdır: Kaggle *Add-ons → Secrets* bölümüne `HF_TOKEN` olarak ekleyin. Token'ı koda yazmayın.
+> - Sunucu adresi verilmezse HD render Hugging Face `yisol/IDM-VTON` alanını (günlük ücretsiz kota) kullanır.
 
 ---
 
@@ -61,7 +44,7 @@ VTON/
 │       └── ansur.py           # ANSUR 3B çevre -> 2B genişlik
 ├── app.py                     # Gradio arayüzü
 ├── CLAUDE.md                  # AI / Geliştirici mimari ve dosya rehberi
-├── colab_run.ipynb            # Colab notebook'u
+├── colab/kaggle/              # Ücretsiz Kaggle GPU sunucusu (CatVTON + MV-VTON) kaynakları
 ├── pyproject.toml
 ├── requirements.txt
 ├── beden_tablolari.json       # Marka bazlı beden tablosu önbelleği
