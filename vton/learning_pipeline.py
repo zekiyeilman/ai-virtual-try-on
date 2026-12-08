@@ -1,4 +1,4 @@
-"""Tek çağrıda öğrenme hattı: fotoğraf öznitelikleri (artımlı) → ML düzeltme → Çapa + Kademe → karşılaştırma.
+"""Tek çağrıda öğrenme hattı: fotoğraf öznitelikleri (artımlı) → ML düzeltme → Manken Bedeni + Beden Farkı → karşılaştırma.
 
 Hedef tanımı (arayüz ve rapor aynı tanımı kullanır):
   Bir ölçü "isabetli" sayılır ⇔ |tahmin − gerçek| ≤ %5 × gerçek. Neden %5: komşu iki beden arasındaki fark
@@ -30,7 +30,7 @@ def _comparisons():
 
 def train_all(progress: Optional[Callable[[float, str], None]] = None,
               use_embeddings: bool = True) -> Dict[str, object]:
-    """use_embeddings: DINOv2 görsel gömmeleriyle ek bir Çapa + Kademe çeşidi de ölçülür (karşılaştırma satırı)."""
+    """use_embeddings: DINOv2 görsel gömmeleriyle ek bir Manken Bedeni + Beden Farkı çeşidi de ölçülür (karşılaştırma satırı)."""
     import pandas as pd
 
     from .anchor_grade import build_frame, evaluate_and_train
@@ -42,6 +42,11 @@ def train_all(progress: Optional[Callable[[float, str], None]] = None,
     rows = _comparisons()
     if not rows:
         return {"ok": False, "message": "Önce '② Doğruluğu Hesapla' çalıştırılmalı."}
+
+    say(0.03, "Fizik kuralının sapma düzeltmesi…")
+    from .physics_calibration import fit_calibration
+
+    phys_cal = fit_calibration(rows)
 
     say(0.05, "ML düzeltme modeli eğitiliyor…")
     ml = train_correction(rows, ML_MODEL_PATH)
@@ -61,9 +66,10 @@ def train_all(progress: Optional[Callable[[float, str], None]] = None,
     for f in Path(DEFACTO_DATASET_DIR).glob("*/ground_truth.json"):
         gts[f.parent.name] = json.loads(f.read_text(encoding="utf-8"))
 
-    say(0.8, "Çapa + Kademe modeli (ürün bazlı çapraz doğrulama)…")
+    say(0.8, "Manken Bedeni + Beden Farkı modeli (kalıp bazlı çapraz doğrulama)…")
     df = build_frame(rows, gts, photo)
-    ag = evaluate_and_train(df)
+    # kalıp bazlı CV: aynı ölçü tablosunu paylaşan ürünler (renk varyantı / ortak kalıp) aynı katta — en sıkı test
+    ag = evaluate_and_train(df, group_col="pattern")
     oof = ag.pop("oof", {})
     # Ürün başına dürüst tahmin (model o ürünü hiç görmeden): arayüzde ürün inceleme tablosu kullanır
     df.assign(anchor_cm=oof.get("photo"))[["product_id", "size_raw", "measure", "gt_cm", "pred_cm", "anchor_cm"]] \
@@ -75,13 +81,17 @@ def train_all(progress: Optional[Callable[[float, str], None]] = None,
         "photo_ok_products": int(sum(1 for r in photo.values() if r.get("photo_ok"))),
         "methods": [
             {"key": "physics", "name": "Fizik (eski)", **ag["physics"]},
+            {"key": "physics_cal", "name": "Fizik (sapması düzeltilmiş)", "hit5_pct": phys_cal["hit5_calibrated"],
+             "mae_cm": phys_cal["mae_calibrated"]},
             {"key": "ml", "name": "ML düzeltme", **(ml.get("after") or {})},
-            {"key": "anchor_nophoto", "name": "Çapa + Kademe (fotoğrafsız)", **ag["anchor_grade_nophoto"]},
-            {"key": "anchor_photo", "name": "Çapa + Kademe (fotoğraflı)", **ag["anchor_grade_photo"]},
+            {"key": "anchor_nophoto", "name": "Manken Bedeni + Beden Farkı (fotoğrafsız)", **ag["anchor_grade_nophoto"]},
+            {"key": "anchor_photo", "name": "Manken Bedeni + Beden Farkı (fotoğraflı)", **ag["anchor_grade_photo"]},
         ] + [{"key": f"anchor_{k}", "name": name, **ag[f"anchor_grade_{k}"]}
-             for k, name in (("emb", "Çapa + Kademe (fotoğraflı + görsel gömme)"),
-                             ("names", "Çapa + Kademe (fotoğraflı + ürün adı)"),
-                             ("names_knn", "Çapa + Kademe (fotoğraflı + ürün adı + benzer ürünler)"))
+             for k, name in (("emb", "Manken Bedeni + Beden Farkı (fotoğraflı + görsel gömme)"),
+                             ("names", "Manken Bedeni + Beden Farkı (fotoğraflı + ürün adı)"),
+                             ("names_knn", "Manken Bedeni + Beden Farkı (fotoğraflı + ürün adı + benzer ürünler)"),
+                             ("nophoto_names", "Manken Bedeni + Beden Farkı (fotoğrafsız + ürün adı)"),
+                             ("deployed_nophoto", "Uygulamadaki model, fotoğrafsız sorgu (kNN tipik komşu)"))
              if f"anchor_grade_{k}" in ag],
         "by_measure": {
             "physics": ag["by_measure_physics"],
@@ -90,6 +100,8 @@ def train_all(progress: Optional[Callable[[float, str], None]] = None,
             **{f"anchor_{k}": ag[f"by_measure_{k}"] for k in ("emb", "names", "names_knn") if f"by_measure_{k}" in ag},
         },
         "trained_at": ag["trained_at"],
+        "nophoto_choice": ag.get("nophoto_choice"),
+        "cv_group": ag.get("cv_group"),
     }
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     METHODS_JSON.write_text(json.dumps(methods, ensure_ascii=False, indent=2), encoding="utf-8")

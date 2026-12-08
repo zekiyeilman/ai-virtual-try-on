@@ -1,5 +1,5 @@
 """Görsel gömme (DINOv2): ürün fotoğrafından öğrenilmiş öznitelik — geometrik ölçümün yakalamadığı kesim, kumaş,
-kalıp bilgisi için. Çapa + Kademe modeline PCA ile indirgenmiş olarak eklenir (`anchor_grade.EMB_PREFIXES`).
+kalıp bilgisi için. Manken Bedeni + Beden Farkı modeline PCA ile indirgenmiş olarak eklenir (`anchor_grade.EMB_PREFIXES`).
 
 - Model: facebook/dinov2-small (Apache-2.0, ticari kullanıma açık), 384 boyutlu CLS gömmesi.
 - Ürün başına iki gömme: düz zemin (`duz_on.jpg`, `ef_*`) ve manken fotoğrafı (`olcu_ref.jpg` ya da `on.jpg`,

@@ -1,4 +1,4 @@
-"""Çapa + Kademe mantığı, fotoğraf kalite puanı, bel boşluğu efekti, kapanma doldurma ve scraper yardımcıları."""
+"""Manken Bedeni + Beden Farkı mantığı, fotoğraf kalite puanı, bel boşluğu efekti, kapanma doldurma ve scraper yardımcıları."""
 import cv2
 import numpy as np
 import pandas as pd
@@ -106,7 +106,7 @@ def test_product_id_and_height_helpers():
 def test_fit_summary_html_shows_real_vs_estimate_and_warning():
     from vton.ui_fit_summary import fit_summary_html
 
-    rows = [{"measure": "Bel", "real": 40.0, "estimate": 41.0, "estimate_src": "Çapa + Kademe", "err_cm": 1.0,
+    rows = [{"measure": "Bel", "real": 40.0, "estimate": 41.0, "estimate_src": "Manken Bedeni + Beden Farkı", "err_cm": 1.0,
              "err_pct": 2.5, "used": 40.0, "body": 32.0, "ease_cm": 16.0, "status": "🟢 Rahat"}]
     out = fit_summary_html(rows, {"code": "falls", "text": "Kemersiz belden DÜŞER"}, "XL", "Jean")
     assert "Ürünün gerçek ölçüsü" in out and "40.0 cm" in out and "+1.0 cm" in out and "DÜŞER" in out
@@ -136,3 +136,52 @@ def test_crawl_log_parsing_tracks_category_progress():
     assert st.done_categories == []          # son başlatmadan öncesi sayılmaz
     st2 = parse_log(log + "\n[DeFacto] kadin-t-shirt: 1 yeni ürün | veri seti: 11\n[DeFacto] ERİŞİM ENGELLENDİ — x")
     assert st2.done_categories == ["kadin-t-shirt"] and st2.current is None and st2.blocked
+
+
+def test_koton_crawl_log_and_dataset_split(tmp_path, monkeypatch):
+    """Koton paneli kendi günlüğünü okur; ürün sayısı yalnız koton_ klasörleridir (DeFacto'dan ayrı)."""
+    from vton import crawl_monitor as cm
+    log = "\n".join([
+        f"{cm.START_MARK} 2026-11-25 10:00 ===",
+        "[Koton] kadin-pantolon: listede 38 ürün, 8 zaten veri setinde",
+        "[Koton] koton_4158104: lower_body/Regular | manken 176.0cm 79.0/59.0/88.0 beden=S | tablo=7 beden | görseller=['on']",
+        "[Koton] ölçü yok, atlandı: https://www.koton.com/x-4000001/",
+        "[Koton] kadin-pantolon: 1 yeni ürün | Koton toplam: 9",
+        "[Koton] erkek-tisort: listede 42 ürün, 0 zaten veri setinde",
+    ])
+    st = cm.parse_log(log, site="koton")
+    assert st.done_categories == ["kadin-pantolon"] and st.current == "erkek-tisort" and st.to_open == 42
+    assert st.saved_total == 1 and st.last_products == ["koton_4158104 · lower · Regular"]
+    assert cm.parse_log(log).saved_total == 0          # DeFacto paneli Koton satırlarını saymaz
+    listing = cm.parse_log(log + "\n[Koton] erkek-gomlek: liste taranıyor — sayfa 10, 460 ürün", site="koton")
+    assert listing.current == "erkek-gomlek" and listing.listing == (10, 460)
+    assert st.listing is None                           # 'listede N ürün' satırı listeyi bitirir
+    for name in ("koton_4158104", "koton_4158105", "3563180"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "ground_truth.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(cm, "DEFACTO_DATASET_DIR", tmp_path)
+    assert cm.dataset_stats(site="koton")[0] == 2 and cm.dataset_stats()[0] == 1
+    assert cm.SITES["koton"].categories and cm.SITES["koton"].module == "vton.scraper.koton"
+
+
+def test_koton_waiting_on_block_shows_in_panel():
+    from vton.crawl_monitor import parse_log
+
+    log = ("=== Tarama başladı 2026-11-28 19:00 ===\n"
+           "[Koton] Site erişimi kısıtladı (HTTP 403: https://www.koton.com/kadin-etek/) — 30 dk bekleniyor, "
+           "sonra aynı yerden devam (kalan deneme: 3)\n")
+    st = parse_log(log, "koton")
+    assert st.waiting_block == 30 and not st.blocked
+
+
+def test_elastic_or_drawstring_waist_does_not_slide():
+    """3464284 jogger (HD 2026-12-05): bel +6,3 cm → ısı haritası 'BEL BOL: KALÇAYA KAYAR' dedi; eşofman/jogger
+    lastikli + bağcıklı beldir, bolluk toplanır. Kalçadan da genişse yine düşer."""
+    from vton.fit_effects import adjustable_waist
+
+    assert adjustable_waist("Standart Fit Modal Jogger Eşofman Altı")
+    assert adjustable_waist("BELİ LASTİKLİ Kumaş Pantolon")
+    assert not adjustable_waist("Mom Fit Yüksek Bel Jean")
+    assert waist_verdict(85.3, 79, 94, 3.0, adjustable=True)["code"] == "ok"
+    assert waist_verdict(85.3, 79, 94, 3.0)["code"] == "slides"
+    assert waist_verdict(110, 79, 94, 3.0, adjustable=True)["code"] == "falls"

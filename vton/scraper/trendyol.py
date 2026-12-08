@@ -1,12 +1,12 @@
 import re
 import json
+import html as htmllib
 import os
 import cv2
 import numpy as np
 import mediapipe as mp
 import requests
 import time
-import subprocess
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.common.by import By
@@ -41,81 +41,67 @@ logging.getLogger('selenium.webdriver.common.service').setLevel(logging.FATAL)
 # 1. BÖLÜM: OTONOM CHROME SCRAPER (SNIPER MODU)
 # ============================================================================
 
-from ..paths import BEDEN_TABLOSU_JSON, CHROME_PROFILE_DIR
+from ..paths import BEDEN_TABLOSU_JSON
+
+
+HTTP_HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/158.0 Safari/537.36", "Accept-Language": "tr-TR,tr;q=0.9"}
+DESC_WAIT_S = 10.0       # görünmez tarayıcıda açıklamanın (manken ölçüsü) yüklenmesi için en fazla bekleme
+IMAGE_WORKERS = 4        # statik CDN (cdn.dsmcdn.com), ana siteye istek değil
+_MANKEN_RE = re.compile(r"(?i)(manken|mankenin|modelin|model\s*(?:ölçü|bilgi|boy|beden))")
 
 
 class TrendyolOtonomScraper:
-    def __init__(self):
-        self.chrome_process = None
+    """Trendyol / Trendyol Milla ürün kazıyıcısı (DeFacto kazıyıcısıyla aynı düzen).
 
-        # Colab / Linux: görünür Chrome yok, headless sürücü kullanılır
-        if os.name != "nt" or os.environ.get("VTON_HEADLESS"):
-            self.driver = self._headless_chrome_baslat()
-            print("[OK] Headless Chrome başarıyla başlatıldı!")
-            return
+    1. Hızlı yol (~0,3 sn, tarayıcısız): sayfa HTML'i düz HTTP ile alınır; ürün adı, görseller (SEO ld+json),
+       özellikler (Kalıp, Materyal, Model Boyu / Model Bedeni) ve cinsiyet buradan okunur.
+    2. Yedek yol: manken ölçüsü HTML'de yoksa görünmez (headless) Chrome sayfayı açar ve açıklama yüklenene
+       kadar en fazla DESC_WAIT_S saniye bekler. Görünür pencere açılmaz (istenirse VTON_VISIBLE=1).
+    Erişim engellenirse (captcha / 403) durur; aşmaya çalışmaz.
+    """
 
-        self._chrome_otomatik_baslat()
+    def __init__(self, headless: bool = True):
+        self.headless = headless and not os.environ.get("VTON_VISIBLE")
+        self._driver = None
+        self._http = requests.Session()
+        self._http.headers.update(HTTP_HEADERS)
+        self.last_product: dict = {}   # ad, marka, özellikler, manken bedeni (arayüz / ölçü kaynağı için)
 
-        chrome_options = Options()
-        chrome_options.add_experimental_option("debuggerAddress", "127.0.0.1:9222")
+    @property
+    def driver(self):
+        """Görünmez Chrome yalnız gerektiğinde açılır (DeFactoScraper.driver ile aynı ayarlar)."""
+        if self._driver is None:
+            from selenium.common.exceptions import SessionNotCreatedException
 
-        for i in range(5):
+            opts = Options()
+            opts.page_load_strategy = "eager"
+            if self.headless:
+                opts.add_argument("--headless=new")
+            for arg in ("--window-size=1366,2000", "--lang=tr-TR", "--no-sandbox", "--disable-dev-shm-usage",
+                        f"--user-agent={HTTP_HEADERS['User-Agent']}"):
+                opts.add_argument(arg)
+            for binary in ("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"):
+                if os.path.exists(binary):   # Colab / Linux
+                    opts.binary_location = binary
+                    break
+            servis = _yerel_chromedriver_servisi()
             try:
-                servis = _yerel_chromedriver_servisi()
-                self.driver = webdriver.Chrome(options=chrome_options, service=servis) if servis else webdriver.Chrome(options=chrome_options)
-                print("[OK] Otonom Chrome tarayıcısına başarıyla bağlanıldı!")
-                break
-            except Exception:
-                time.sleep(1)
-        else:
-            raise Exception("Chrome bağlantısı kurulamadı.")
-
-    def _headless_chrome_baslat(self):
-        print("[SYSTEM] Linux/Colab ortamı algılandı, headless Chrome başlatılıyor...")
-        opts = Options()
-        opts.add_argument("--headless=new")
-        opts.add_argument("--no-sandbox")
-        opts.add_argument("--disable-dev-shm-usage")
-        opts.add_argument("--window-size=1366,2000")
-        opts.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
-        for binary in ("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"):
-            if os.path.exists(binary):
-                opts.binary_location = binary
-                break
-        servis = _yerel_chromedriver_servisi()
-        return webdriver.Chrome(options=opts, service=servis) if servis else webdriver.Chrome(options=opts)
-
-    def _chrome_otomatik_baslat(self):
-        print("[SYSTEM] Sistem kendi özel tarayıcısını başlatıyor...")
-        olasi_yollar = [
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-            os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe")
-        ]
-        chrome_yolu = next((yol for yol in olasi_yollar if os.path.exists(yol)), None)
-        if not chrome_yolu:
-            raise Exception("Chrome.exe bulunamadı!")
-
-        profil_dizini = str(CHROME_PROFILE_DIR)
-        komut = [
-            chrome_yolu,
-            "--remote-debugging-port=9222",
-            f"--user-data-dir={profil_dizini}",
-            "--no-first-run",
-            "--no-default-browser-check"
-        ]
-        self.chrome_process = subprocess.Popen(komut)
-        time.sleep(2)
+                self._driver = webdriver.Chrome(options=opts, service=servis) if servis else webdriver.Chrome(options=opts)
+            except SessionNotCreatedException:
+                print("[Trendyol] chromedriver sürümü Chrome ile uyuşmuyor — uygun sürüm indiriliyor")
+                self._driver = webdriver.Chrome(options=opts)
+            self._driver.set_page_load_timeout(45)
+        return self._driver
 
     def kapat(self):
-        try:
-            if hasattr(self, 'driver'):
-                self.driver.quit()
-            if self.chrome_process:
-                self.chrome_process.terminate()
-        except:
-            pass
+        if self._driver is not None:
+            try:
+                self._driver.quit()
+            except Exception:
+                pass
+            finally:
+                self._driver = None
 
     def extract_measurements(self, text):
         olcumler = {}
@@ -267,6 +253,9 @@ class TrendyolOtonomScraper:
         if mevcut_tablo:
             return mevcut_tablo
             
+        if self._driver is None:   # tablo için ayrıca tarayıcı açılmaz (Trendyol tablosu çoğunlukla görsel)
+            print(f"[INFO] {marka} - {demografi} - {kategori} için kayıtlı beden tablosu yok.")
+            return None
         print(f"[WARN] {marka} - {demografi} - {kategori} için beden tablosu JSON'da yok. Sayfadan öğreniliyor...")
         yeni_tablo = self._sayfadan_beden_tablosu_ogren()
         
@@ -291,254 +280,153 @@ class TrendyolOtonomScraper:
             
         return None
 
-    def scrape(self, url):
-        print(f"\n[WEB] [Scraper] Ürün sayfasına gidiliyor: {url}")
+    # --- hızlı yol: düz HTTP ---
+    def _fetch_html(self, url):
         try:
-            self.driver.get(url)
-            time.sleep(3)  # Sayfanın oturmasını bekle
+            r = self._http.get(url, timeout=20)
+        except requests.RequestException as e:
+            print(f"[Trendyol] Sayfa alınamadı: {e}")
+            return None
+        low = r.text[:20000].lower()
+        if r.status_code != 200 or "captcha" in low or "access denied" in low:
+            print(f"[Trendyol] Sayfa erişimi engellendi ya da başarısız (HTTP {r.status_code}); aşılmaya çalışılmaz.")
+            return None
+        return r.text
 
-            olcumler = {}
-            urun_gorselleri = []
-            tam_metin = ""
-
-            # ---------------------------------------------------------
-            # 🎯 0. AŞAMA: DOM Üzerindeki Gerçek Carousel (Varyant Doğruluğu İçin)
-            # ---------------------------------------------------------
+    @staticmethod
+    def _ld_product(html):
+        for m in re.finditer(r'<script type="application/ld\+json"[^>]*>(.*?)</script>', html, re.S):
             try:
-                thumbs = self.driver.find_elements(By.CSS_SELECTOR, "img[class*='carouselThumbsImage'], .gallery-item img, img[itemprop='image']")
-                for img in thumbs:
-                    src = img.get_attribute("src") or img.get_attribute("data-src")
-                    if src and str(src).startswith("http"):
-                        if "mnresize" in src:
-                            high_res = re.sub(r'mnresize/\d+/\d+', 'mnresize/1200/1800', src)
-                        elif "hepsiburada.net" in src and "/s/" in src: # Hepsiburada yüksek çözünürlük
-                            # Örn: .../s/123/224/... -> .../s/123/1500/...
-                            high_res = re.sub(r'/s/\d+/\d+/', lambda m: m.group(0).replace(m.group(0).split('/')[3], '1500'), src)
-                        else:
-                            high_res = src
-                        if high_res not in urun_gorselleri:
-                            urun_gorselleri.append(high_res)
-                if urun_gorselleri:
-                    print(f"[OK] Görseller doğrudan DOM Carousel'den çekildi: {len(urun_gorselleri)} adet")
-            except Exception:
-                pass
+                d = json.loads(m.group(1))
+            except ValueError:
+                continue
+            for item in (d if isinstance(d, list) else [d]):
+                if isinstance(item, dict) and item.get("@type") == "Product":
+                    return item
+        return {}
 
-            # ---------------------------------------------------------
-            # 🎯 1. AŞAMA: JavaScript Belleğine Sızıyoruz (Açıklamalar & Yedek Resimler)
-            # ---------------------------------------------------------
+    @staticmethod
+    def _ld_images(product):
+        img = product.get("image")
+        urls = []
+        if isinstance(img, dict):
+            img = img.get("contentUrl") or img.get("url")
+        for x in (img if isinstance(img, list) else [img]):
+            u = x.get("url") if isinstance(x, dict) else x
+            if u and str(u).startswith("http") and u not in urls:
+                urls.append(re.sub(r"mnresize/\d+/\d+", "mnresize/1200/1800", u))
+        return urls
+
+    @staticmethod
+    def _ld_attributes(product):
+        out = {}
+        for p in product.get("additionalProperty") or []:
+            if isinstance(p, dict) and p.get("name"):
+                out[str(p["name"]).strip()] = str(p.get("unitText") or p.get("value") or "").strip()
+        return out
+
+    @staticmethod
+    def _attr_measurements(attrs):
+        """'Model Boyu' = '1.76' / '176 cm' → manken_boy; 'Model Bedeni' → beden etiketi."""
+        olc = {}
+        for k, v in attrs.items():
+            kl = k.lower()
+            if "model" in kl and "boy" in kl:
+                m = re.search(r"(\d[.,]\d{2}|\d{3})", v)
+                if m:
+                    val = float(m.group(1).replace(",", "."))
+                    val = val * 100 if val < 3 else val
+                    if 140 <= val <= 205:
+                        olc["manken_boy"] = val
+        return olc
+
+    # --- yedek yol: görünmez tarayıcıda açıklama ---
+    def _page_text_headless(self, url):
+        try:
             try:
-                # Sayfa yüklendikten sonra doğrudan Trendyol'un iç veri tabanına bağlan
-                state = self.driver.execute_script("return window.__PRODUCT_DETAIL_APP_INITIAL_STATE__ || window.__INITIAL_STATE__;")
-                product = None
-                if state:
-                    if 'product' in state:
-                        product = state['product']
-                    elif 'productDetail' in state and 'product' in state['productDetail']:
-                        product = state['productDetail']['product']
-
-                if product:
-                    if not urun_gorselleri:
-                        for img in product.get('images', []):
-                            if not str(img).startswith('http'):
-                                urun_gorselleri.append(f"https://cdn.dsmcdn.com/mnresize/1200/1800{img}")
-                            else:
-                                urun_gorselleri.append(img)
-
-                    # Sadece satıcının yazdığı açıklamayı al (Müşteri yorumları karışmaz)
-                    text_parts = [product.get('description', '')]
-                    for cd in product.get('contentDescriptions', []):
-                        if isinstance(cd, dict):
-                            text_parts.append(cd.get('description', ''))
-                        elif isinstance(cd, str):
-                            text_parts.append(cd)
-
-                    tam_metin = " ".join(text_parts)
-                    print("[OK] Veriler JavaScript belleğinden tertemiz çekildi!")
-            except Exception as e:
+                self.driver.get(url)
+            except Exception:   # yavaş alt kaynak: DOM hazır olabilir
                 pass
+            deadline = time.monotonic() + DESC_WAIT_S
+            scrolled = False
+            text = ""
+            while time.monotonic() < deadline:
+                text = self.driver.execute_script("return document.body ? document.body.innerText : '';") or ""
+                if _MANKEN_RE.search(text):
+                    break
+                if not scrolled and time.monotonic() > deadline - DESC_WAIT_S / 2:
+                    self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight * 0.6);")
+                    scrolled = True
+                time.sleep(0.5)
+            return text
+        except Exception as e:
+            print(f"[Trendyol] Görünmez tarayıcı hatası: {e}")
+            return ""
 
-            # 3. YENİ MOD: SEO (ld+json) verisinden %100 Doğru Görselleri Çekme
-            if not urun_gorselleri:
+    def scrape(self, url):
+        """Dönüş (eski arayüzle aynı): (manken ölçüleri, görsel URL'leri, beden tablosu, demografi)."""
+        t0 = time.time()
+        print(f"\n[WEB] [Trendyol] Ürün sayfası okunuyor: {url}")
+        html = self._fetch_html(url) or ""
+        product = self._ld_product(html) if html else {}
+        attrs = self._ld_attributes(product)
+        gorseller = self._ld_images(product)
+        text = htmllib.unescape(re.sub(r"<[^>]+>", " ", html)) if html else ""
+        olcumler = {**self.extract_measurements(text), **self._attr_measurements(attrs)}
+        kaynak = "HTTP"
+
+        if not any(k in olcumler for k in ("manken_gogus", "manken_bel", "manken_kalca")):
+            page = self._page_text_headless(url)
+            if page:
+                kaynak = "HTTP + görünmez tarayıcı"
+                olcumler = {**self.extract_measurements(page), **olcumler}
+                text = text + "\n" + page
+            if not gorseller and self._driver is not None:
                 try:
-                    ld_scripts = self.driver.find_elements(By.CSS_SELECTOR, "script[type='application/ld+json']")
-                    for s in ld_scripts:
-                        text = s.get_attribute("innerHTML")
-                        if text and "image" in text and "Product" in text:
-                            data = json.loads(text)
-                            if isinstance(data, dict) and data.get("@type") == "Product":
-                                images = data.get("image", [])
-                                raw_urls = []
-                                if isinstance(images, str):
-                                    raw_urls.append(images)
-                                elif isinstance(images, dict):
-                                    raw_urls.append(images.get("url", ""))
-                                elif isinstance(images, list):
-                                    for img in images:
-                                        if isinstance(img, str): raw_urls.append(img)
-                                        elif isinstance(img, dict): raw_urls.append(img.get("url", ""))
-                                        
-                                for img_url in raw_urls:
-                                    if not img_url: continue
-                                    if "mnresize" in img_url:
-                                        high_res = re.sub(r'mnresize/\d+/\d+', 'mnresize/1200/1800', img_url)
-                                    else:
-                                        high_res = img_url
-                                    if high_res not in urun_gorselleri:
-                                        urun_gorselleri.append(high_res)
-                                if urun_gorselleri:
-                                    break
+                    srcs = self._driver.execute_script(
+                        "return Array.from(document.images).map(i => i.currentSrc || i.src)"
+                        ".filter(s => s && s.includes('cdn.dsmcdn.com') && s.includes('/prod/'));") or []
+                    for s in srcs:
+                        s = re.sub(r"mnresize/\d+/\d+", "mnresize/1200/1800", s)
+                        if s not in gorseller:
+                            gorseller.append(s)
+                    gorseller = gorseller[:8]
                 except Exception:
                     pass
 
-            # ---------------------------------------------------------
-            # 🎯 4. EVRENSEL FALLBACK: Hiçbir şey bulunamazsa Ekrandaki Büyük Resimleri Tara
-            # ---------------------------------------------------------
-            if not urun_gorselleri:
-                try:
-                    script = """
-                    var imgs = document.getElementsByTagName('img');
-                    var valid = [];
-                    for (var i=0; i<imgs.length; i++) {
-                        var img = imgs[i];
-                        if (img.src && img.src.startsWith('http') && !img.src.includes('.svg') && !img.src.includes('.gif')) {
-                            // Eni VEYA boyu 400 pikselden büyük olanlar ana ürün resmidir (ikonları eler)
-                            // Ayrıce benzer ürünleri elemeyi garantilemek için Y-ekseninde en üstte (ilk 1500px) olanlara bak
-                            var absoluteY = window.scrollY + img.getBoundingClientRect().top;
-                            if ((img.naturalWidth > 400 || img.naturalHeight > 400 || img.width > 400 || img.height > 400) && absoluteY < 1500) {
-                                valid.push(img.src);
-                            }
-                        }
-                    }
-                    return Array.from(new Set(valid));
-                    """
-                    b_imgs = self.driver.execute_script(script)
-                    if b_imgs:
-                        # Hepsiburada gibi sitelerde resimleri HQ yap
-                        for src in b_imgs:
-                            if "hepsiburada.net" in src and "/s/" in src:
-                                src = re.sub(r'/s/\d+/\d+/', lambda m: m.group(0).replace(m.group(0).split('/')[3], '1500'), src)
-                            if src not in urun_gorselleri:
-                                urun_gorselleri.append(src)
-                        print(f"[OK] Fallback (Evrensel): Sayfadan {len(urun_gorselleri)} adet yüksek çözünürlüklü resim çekildi.")
-                except Exception:
-                    pass            # Sayfayı aşağı kaydırarak (Lazy Load) gizli içeriklerin yüklenmesini tetikle
-            try:
-                self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight/2);")
-                time.sleep(1.5)
-                self.driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-                time.sleep(1.5)
-                
-                # Tüm butonlara tıklamayı dene ("Daha Fazla Göster" vb.)
-                buttons = self.driver.find_elements(By.TAG_NAME, "button")
-                for btn in buttons:
-                    if btn.is_displayed() and ("daha" in btn.text.lower() or "tüm" in btn.text.lower() or "özellik" in btn.text.lower()):
-                        try:
-                            self.driver.execute_script("arguments[0].click();", btn)
-                            time.sleep(1)
-                        except:
-                            pass
-            except Exception:
-                pass
-                
-            # JS State ve SEO'dan çekilen metinlere ek olarak HER ZAMAN DOM Fallback (Agresif Mod) kullan
-            try:
-                body_text = self.driver.find_element(By.TAG_NAME, "body").get_attribute("textContent")
-                page_src = self.driver.page_source
-                clean_html = re.sub(r'<[^>]+>', ' ', page_src)
-                tam_metin = str(tam_metin) + " \n " + str(body_text) + " \n " + clean_html
-            except Exception:
-                pass
-
-            if not urun_gorselleri:
-                # Sayfadaki tüm resimleri tara ve sadece ürün/manken resimlerini süz
-                # Benzer ürün resimlerini engellemek için sadece ürün galerisine öncelik ver
-                tum_resimler = self.driver.find_elements(By.CSS_SELECTOR, ".gallery-container img, .product-image-container img, .base-product-image img, .detail-main-image-container img")
-                if not tum_resimler:
-                    tum_resimler = self.driver.find_elements(By.TAG_NAME, "img")
-                    
-                for img in tum_resimler:
-                    src = img.get_attribute("src") or img.get_attribute("data-src")
-                    if src and "cdn.dsmcdn.com" in src and "/ty" in src:
-                        # Kargo, kampanya, logo, review resimlerini dışla
-                        if any(x in src.lower() for x in ["stamp", "icon", "logo", "avatar", "badge", "rating"]):
-                            continue
-                        
-                        # Resmi yüksek çözünürlüğe (1200x1800) zorla
-                        if "mnresize" in src:
-                            high_res = re.sub(r'mnresize/\d+/\d+', 'mnresize/1200/1800', src)
-                        else:
-                            high_res = src
-                            
-                        if high_res not in urun_gorselleri:
-                            urun_gorselleri.append(high_res)
-                            
-                # Çok fazla alakasız resim geldiyse sadece ürün galerisini (ilk 6 resim) tut
-                urun_gorselleri = urun_gorselleri[:6]
-
-            # Süzgeci çalıştır
-            olcumler = self.extract_measurements(tam_metin)
-            beden_tablosu = self.extract_beden_tablosu(tam_metin, url)
-            _, _, demografi = self._kategori_ve_marka_belirle(url, tam_metin)
-
-            return olcumler, urun_gorselleri, beden_tablosu, demografi
-
-        except Exception as e:
-            print(f"[ERROR] [Scraper Hatası]: {e}")
-            return {}, [], None, "kadin"
+        gender = ((product.get("audience") or {}).get("suggestedGender") or "").lower()
+        marka, _, demografi = self._kategori_ve_marka_belirle(url, text)
+        if gender in ("female", "male") and demografi not in ("cocuk", "bebek"):
+            demografi = "kadin" if gender == "female" else "erkek"
+        model_bedeni = next((v for k, v in attrs.items() if "model" in k.lower() and "beden" in k.lower()), None)
+        self.last_product = {"product_name": product.get("name"), "brand": (product.get("brand") or {}).get("name"),
+                             "attributes": attrs, "worn_size_raw": model_bedeni, "fit_raw": attrs.get("Kalıp"),
+                             "material": attrs.get("Materyal Bileşeni") or attrs.get("Materyal")}
+        beden_tablosu = self.extract_beden_tablosu(text, url)
+        print(f"[Trendyol] {len(gorseller)} görsel, manken ölçüsü: {olcumler or 'yok'} "
+              f"({kaynak}, {time.time() - t0:.1f} sn)")
+        return olcumler, gorseller, beden_tablosu, demografi
 
     def gorsel_indir(self, img_url):
-        print(f"[DL] [Image Engine] Görsel indiriliyor: {img_url}")
-        
-        # 1. Aşama: Selenium üzerinden indirmeyi dene (Eğer Python DNS hatası veriyorsa Chrome üzerinden dolaylı indirme yapar)
-        try:
-            if hasattr(self, 'driver'):
-                self.driver.set_script_timeout(15)
-                script = """
-                var done = arguments[0];
-                fetch('%s')
-                    .then(response => response.blob())
-                    .then(blob => {
-                        var reader = new FileReader();
-                        reader.onload = function() { done(reader.result); };
-                        reader.readAsDataURL(blob);
-                    })
-                    .catch(err => done('ERROR: ' + err.message));
-                """ % img_url
-                b64_str = self.driver.execute_async_script(script)
-                if b64_str and not str(b64_str).startswith('ERROR'):
-                    b64_data = b64_str.split(',')[1]
-                    import base64
-                    img_arr = np.frombuffer(base64.b64decode(b64_data), np.uint8)
-                    return cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
-                else:
-                    print(f"[WARN] Selenium indirmesi başarısız oldu: {b64_str}")
-        except Exception as e:
-            print(f"[WARN] Selenium ile resim çekilemedi: {e}")
-
-        # 2. Aşama: Fallback olarak requests kullan
-        print("[WARN] Chrome ile indirme başarısız. Klasik yöntem deneniyor...")
+        """Statik CDN'den görsel (tarayıcı açılmaz). Başarısızsa iki kez daha dener."""
         for attempt in range(3):
             try:
-                headers = {"User-Agent": "Mozilla/5.0"}
-                res = requests.get(img_url, headers=headers, timeout=10)
+                res = self._http.get(img_url, timeout=15)
                 if res.status_code == 200:
-                    img_arr = np.asarray(bytearray(res.content), dtype=np.uint8)
-                    return cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
-            except Exception as e:
-                print(f"[WARN] (Deneme {attempt+1}) requests hatası: {e}")
-                time.sleep(1)
-        
-        # 3. Aşama: urllib
-        print("[WARN] requests ile indirme başarısız oldu. urllib üzerinden deneniyor...")
-        try:
-            import urllib.request
-            req = urllib.request.Request(img_url, headers={'User-Agent': 'Mozilla/5.0'})
-            with urllib.request.urlopen(req, timeout=15) as response:
-                img_arr = np.asarray(bytearray(response.read()), dtype=np.uint8)
-                return cv2.imdecode(img_arr, cv2.IMREAD_COLOR)
-        except Exception as e:
-            print(f"[ERROR] urllib ile de indirilemedi: {e}")
+                    img = cv2.imdecode(np.frombuffer(res.content, np.uint8), cv2.IMREAD_COLOR)
+                    if img is not None:
+                        return img
+            except requests.RequestException as e:
+                print(f"[WARN] (Deneme {attempt + 1}) görsel indirilemedi: {e}")
+            time.sleep(0.5 * (attempt + 1))
         return None
+
+    def gorselleri_indir(self, urls):
+        """Görselleri paralel indirir (sıra korunur)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=IMAGE_WORKERS) as pool:
+            return list(pool.map(self.gorsel_indir, urls))
 
 
 # ============================================================================

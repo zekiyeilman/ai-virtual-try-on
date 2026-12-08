@@ -20,6 +20,17 @@ def _varsa(yol):
     return yol if (yol and os.path.exists(yol)) else None
 
 
+def _same_file(a, b):
+    """İki yol aynı dosya ya da birebir aynı içerik mi (ön fotoğrafın arka/yan diye kopyalanması)."""
+    import filecmp
+
+    try:
+        return bool(a and b and os.path.exists(a) and os.path.exists(b)
+                    and (os.path.samefile(a, b) or filecmp.cmp(a, b, shallow=False)))
+    except OSError:
+        return False
+
+
 DEFAULT_PROFILES = {
     "User 1 — İnce Bel Kadın Manken (Boy: 164 | Göğüs: 92 | Bel: 60 | Basen: 89)": {
         "front": "user_on.jpg",
@@ -317,7 +328,14 @@ def _trendyol_veri_cek(url):
         info_md = "### 📊 Linkten Çekilen Manken, Kalıp ve Beden Tablosu Analizi\n"
         info_md += f"- **Otomatik Tespit Edilen Kategori:** `{cat_auto}`\n"
         info_md += f"- **Otomatik Tespit Edilen Kalıp:** `{fit_auto}`\n"
-        info_md += f"- **Otomatik Tespit Edilen Kumaş Esnekliği:** `{stretch_auto}`\n\n"
+        info_md += f"- **Otomatik Tespit Edilen Kumaş Esnekliği:** `{stretch_auto}`\n"
+        bulunan = ["ön"] + [ad for k, ad in (("arka_image_path", "arka"), ("yan_image_path", "yan")) if sonuc.get(k)]
+        eksik = [ad for ad in ("arka", "yan") if ad not in bulunan]
+        info_md += f"- **Ürün fotoğrafları:** {', '.join(bulunan)}"
+        if eksik:
+            info_md += (f" — **{' ve '.join(eksik)} fotoğrafı yok**, o görünüşte ön fotoğraftaki kıyafet kullanılır"
+                        + (" (sırta ön baskı basılmaz)" if "arka" in eksik else ""))
+        info_md += "\n\n"
         if gt:
             info_md += "**Manken Gerçek Verileri (Ground Truth):**\n"
             for k, v in gt.items():
@@ -410,7 +428,7 @@ def islem_baslat(
     vton_results = []
     heatmap_results = []
     mesajlar = []
-    summary_rows, waist_verdict, recommended = None, None, None
+    summary_rows, waist_verdict, recommended, model_look = None, None, None, None
 
     custom_g_path = None
     is_custom_upload = False
@@ -440,6 +458,25 @@ def islem_baslat(
     else:
         back_g = goruntu("arka.jpg") if os.path.exists(goruntu("arka.jpg")) else front_g
         side_g = goruntu("yan.jpg") if os.path.exists(goruntu("yan.jpg")) else front_g
+    # Ürünün arka fotoğrafı yoksa arka.jpg ön fotoğrafın kopyasıdır: ön baskı sırta basılmasın
+    back_is_front_copy = _same_file(back_g, front_g)
+    side_is_front_copy = not is_custom_upload and _same_file(side_g, front_g)
+    # Kıyafet boyu (şort/etek/elbise/pantolon): ürünün mankenli ölçüm fotoğrafındaki kalça–diz noktalarına oranla;
+    # üç görünüşte aynı boy kullanılır (engine._catvton → hd_mask.hem_y_from_anchors)
+    from vton.nodes.segmentation import save_anchors
+
+    length_png = goruntu("temp_garment_length.png")
+    save_anchors(length_png, None)
+    ref_p = goruntu("olcu_ref.jpg")
+    if not is_custom_upload and os.path.exists(ref_p):
+        try:
+            segformer_node.process_image(ref_p, garment_type=garment_type)
+            la = getattr(segformer_node, "last_anchors", None) or {}
+            keep = {k: la[k] for k in ("hip_y", "knee_y", "sleeve") if k in la}   # boy + kol türü (kolsuz/kısa/uzun)
+            if keep:
+                save_anchors(length_png, keep)
+        except Exception as e:
+            print(f"[Boy] Ölçüm fotoğrafından kıyafet boyu alınamadı: {e}")
 
     angles = [
         (user_front, front_g, "on", "Ön"),
@@ -467,7 +504,37 @@ def islem_baslat(
                 mesajlar.append(f"Hata: {label} yönü için segmentasyon başarısız oldu.")
                 continue
 
+            # Arka ürün fotoğrafında kıyafetin büyük kısmı saç/kolla kapalıysa (dolgu lekeli kalır, model desen sanır)
+            # baskısı silinmiş ön kıyafet kullanılır
+            front_png = goruntu("temp_garment_extracted_on.png")
+            if angle_key == "arka" and not back_is_front_copy and os.path.exists(front_png):
+                from vton.nodes.segmentation import prefer_front_for_back
+
+                fg = cv2.imread(front_png, cv2.IMREAD_UNCHANGED)
+                if (fg is not None and fg.ndim == 3 and fg.shape[2] == 4 and prefer_front_for_back(
+                        getattr(segformer_node, "last_fill_frac", 0.0),
+                        int((cropped_garment[:, :, 3] > 127).sum()) if cropped_garment.shape[2] == 4 else 0,
+                        int((fg[:, :, 3] > 127).sum()))):
+                    cropped_garment = fg
+                    back_is_front_copy = True   # aşağıda ön baskı silinir
+                    mesajlar.append("Arka ürün fotoğrafında kıyafet saç/kolla büyük ölçüde kapalı: arka görünüşte "
+                                    "ön kıyafet (baskısız) kullanıldı.")
+            # Ürünün o yönden fotoğrafı yoksa ön fotoğraf kullanılır; ön baskı sırta basılmasın, yan profilde de
+            # (baskı tam yandan görünmez) difüzyon onu göğüste koyu bir leke olarak çizmesin → düz kumaş.
+            copied = (angle_key == "arka" and back_is_front_copy) or (angle_key == "yan" and side_is_front_copy)
+            if copied and cropped_garment.shape[2] == 4:
+                from vton.inference_api import strip_garment_print
+
+                cropped_garment = cropped_garment.copy()
+                cropped_garment[:, :, :3] = strip_garment_print(cropped_garment[:, :, :3], cropped_garment[:, :, 3] > 200)
+            if angle_key == "arka" and back_is_front_copy:
+                mesajlar.append("Ürünün arka fotoğrafı yok: arka görünüşte ön baskı kaldırılarak düz kumaş kullanıldı.")
+            if angle_key == "yan" and side_is_front_copy:
+                mesajlar.append("Ürünün yan fotoğrafı yok: yan görünüş ön fotoğraftaki kıyafetle (baskısız) giydirildi.")
             cv2.imwrite(g_extracted_path, cropped_garment)
+            from vton.nodes.segmentation import save_anchors
+
+            save_anchors(g_extracted_path, getattr(segformer_node, "last_anchors", None))
 
             out_name = goruntu(f"temp_result_{angle_key}.jpg")
 
@@ -495,6 +562,7 @@ def islem_baslat(
                 waist_verdict = getattr(engine, "last_waist_verdict", None)
                 rec = getattr(engine, "last_recommendation", None)
                 recommended = rec[0] if rec else None
+                model_look = getattr(engine, "last_model_look", None)
 
             heatmap_name = out_name.replace(".jpg", "_heatmap.jpg")
 
@@ -521,7 +589,7 @@ def islem_baslat(
         return None, None, f"<div class='fit-sum'>{msg}</div>", "\n\n".join(mesajlar) or msg
 
     summary = fit_summary_html(summary_rows or [], waist_verdict, CategoryRouter.normalize_size_label(desired_size),
-                               (product_record or {}).get("product_name"), recommended)
+                               (product_record or {}).get("product_name"), recommended, model_look)
     return vton_results, heatmap_results, summary, "\n\n".join(mesajlar)
 
 
@@ -639,11 +707,11 @@ with gr.Blocks(title="VTON 360° Beden, Kalıp & Kumaş Duyarlı Sanal Kabin") a
                         value=True,
                         label="🧠 Akıllı kıyafet ölçüsü: ürün ölçü tablosu (DeFacto) varsa onu, yoksa ML düzeltmeli tahmini kullan",
                     )
-                    use_ai_in = gr.Checkbox(value=True, label="🚀 Hugging Face (yisol/IDM-VTON) / Colab HD AI Render Kullan")
+                    use_ai_in = gr.Checkbox(value=True, label="🚀 HD AI Render (Kaggle GPU sunucusu / CatVTON)")
                     colab_url_in = gr.Textbox(
-                        placeholder="https://xxxx.gradio.live (Colab T4 GPU adresinizi girin)",
-                        label="Colab API URL — CatVTON (pantolon/elbise dahil, colab/catvton_server.ipynb) "
-                              "veya IDM-VTON sunucusu; boş bırakılırsa Hugging Face kullanılır",
+                        placeholder="https://xxxx.gradio.live (Kaggle GPU sunucu adresinizi girin)",
+                        label="GPU sunucu adresi (colab/kaggle_vton_server.ipynb): girilirse tüm kategoriler ve görünüşler "
+                              "Kaggle'daki CatVTON ile çizilir. Boş bırakılırsa Hugging Face IDM-VTON (günlük ücretsiz kota) denenir",
                         visible=True,  # HD render varsayılan olarak açık; alan da başlangıçta görünmeli
                     )
 

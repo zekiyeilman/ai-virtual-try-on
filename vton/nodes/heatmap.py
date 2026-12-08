@@ -32,16 +32,7 @@ try:
 except Exception:  # pragma: no cover
     Image = None
 
-# BGR renk durakları: (bolluk_cm, renk)
-_EASE_STOPS: List[Tuple[float, Tuple[int, int, int]]] = [
-    (-8.0, (30, 20, 200)),
-    (-3.0, (40, 40, 245)),
-    (0.0, (20, 150, 255)),
-    (3.0, (40, 215, 245)),
-    (7.0, (90, 225, 150)),
-    (12.0, (70, 200, 60)),
-    (22.0, (150, 170, 20)),
-]
+from ..fit_zones import effective_ease, zone_waist_body  # noqa: E402
 
 _FONT_CANDIDATES = [
     "C:/Windows/Fonts/arial.ttf",
@@ -81,28 +72,9 @@ def _font(size: int, bold: bool = False):
     return f
 
 
-def ease_to_bgr(ease_cm: np.ndarray) -> np.ndarray:
-    """Vektörel bolluk(cm) → BGR renk (N,3) float32."""
-    e = np.asarray(ease_cm, dtype=np.float32)
-    xs = np.array([s[0] for s in _EASE_STOPS], dtype=np.float32)
-    cols = np.array([s[1] for s in _EASE_STOPS], dtype=np.float32)
-    out = np.stack([np.interp(e, xs, cols[:, c]) for c in range(3)], axis=-1)
-    return out.astype(np.float32)
+from ..fit_zones import ease_label, ease_to_bgr  # noqa: E402,F401  (tek kaynak: vton/fit_zones.py)
 
-
-def ease_label(ease_cm: float, fit_key: str, zone: str = "") -> str:
-    if zone in ("PAÇA", "ETEK UCU"):
-        return "Tasarım genişliği (serbest)"
-    if ease_cm < -2.0:
-        return "Dar / Gergin"
-    if ease_cm < 2.0:
-        return "Tam / Saran"
-    loose_lim = {"skinny": 6.0, "slim": 10.0, "regular": 16.0, "oversize": 32.0}.get(fit_key, 16.0)
-    if ease_cm <= loose_lim * 0.55:
-        return "Rahat"
-    if ease_cm <= loose_lim:
-        return "Bol (kalıba uygun)"
-    return "Çok Bol"
+from ..hd_mask import tr_lower  # noqa: E402
 
 
 class FitHeatmapNode:
@@ -210,7 +182,8 @@ class FitHeatmapNode:
     # ------------------------------------------------------------------
     @staticmethod
     def _zones(route, landmarks, h: int, w: int, em: Dict[str, float], um: Dict[str, float], stretch_tol: float,
-               orientation: str, waist_body_cm: Optional[float] = None):
+               orientation: str, waist_body_cm: Optional[float] = None, is_jumpsuit: bool = False,
+               stretch_frac: Optional[float] = None):
         """Bölgeler: (ad, satır_y, etkin_bolluk, ham_fark, vücut_yarı_px, vücut_çevre, kıyafet_çevre).
         waist_body_cm: alt giyimde kemerin OTURDUĞU hizadaki vücut çevresi (düşük bel → kalçaya yakın)."""
         lm = landmarks.landmark
@@ -232,9 +205,8 @@ class FitHeatmapNode:
         g_hi = float(em.get("garment_hips_3d_cm", u_hi + 8))
         tol = stretch_tol * 0.5
 
-        def eff(g: float, u: float) -> float:
-            d = g - u
-            return d + tol if d < 0 else d  # esneklik yalnızca darlığı tolere eder
+        def eff(g: float, u: float) -> float:   # tek kaynak: fit_zones.effective_ease
+            return effective_ease(g, u, stretch_frac, 2.0 * tol)
 
         cat = route.canonical_category
         zones = []  # (ad, y, ease_eff_cm, raw_diff_cm, body_half_px, body_circ, garment_circ)
@@ -261,8 +233,17 @@ class FitHeatmapNode:
             zones.append(("BEL", sh_y + 0.62 * T, eff(g_wa, u_wa), g_wa - u_wa, half_px("waist"), u_wa, g_wa))
             zones.append(("KALÇA", hip_y + 0.08 * T, eff(g_hi, u_hi), g_hi - u_hi, half_px("hips"), u_hi, g_hi))
             if cat == "full_body":
-                zones.append(("ETEK UCU", knee_y, min(max(eff(g_hi, u_hi), 0.0) * 1.3 + 4.0, 12.0), (g_hi - u_hi) * 1.3 + 4.0, 0.0, None, None))
+                # tulum iki bacaklıdır: alt uç etek ucu değil paçadır (yine tasarım genişliği, konforu belirlemez)
+                zones.append(("PAÇA" if is_jumpsuit else "ETEK UCU", knee_y, min(max(eff(g_hi, u_hi), 0.0) * 1.3 + 4.0, 12.0), (g_hi - u_hi) * 1.3 + 4.0, 0.0, None, None))
         return zones, (sh_y, hip_y, knee_y, ank_y, T)
+
+    @staticmethod
+    def _zone_waist_body(route, um, product_name: str, waist_verdict: Optional[dict]) -> Optional[float]:
+        """Alt giyimde BEL bölgesinin vücut çevresi: yüksek belde doğal bel, değilse kemer hizası (fit_zones)."""
+        if route.canonical_category != "lower_body" or not um.get("waist") or not um.get("hips"):
+            return (waist_verdict or {}).get("body_at_band_cm")
+        return zone_waist_body(float(um["waist"]), float(um["hips"]), product_name,
+                               (waist_verdict or {}).get("rise"))[0]
 
     # ------------------------------------------------------------------
     # Ana fonksiyon
@@ -286,6 +267,8 @@ class FitHeatmapNode:
         orientation: str = "front",
         waist_verdict: Optional[dict] = None,
         recommendation: Optional[tuple] = None,
+        product_name: str = "",
+        design_stretch: float = 0.0,
         **_ignored,
     ) -> np.ndarray:
         out = image.copy()
@@ -316,7 +299,10 @@ class FitHeatmapNode:
 
         zones, (sh_y, hip_y, knee_y, ank_y, T) = self._zones(
             route, landmarks, h, w, em, um, stretch_tol, orientation,
-            waist_body_cm=(waist_verdict or {}).get("body_at_band_cm"))
+            waist_body_cm=self._zone_waist_body(route, um, product_name, waist_verdict),
+            is_jumpsuit=route.canonical_category == "full_body" and "tulum" in tr_lower(product_name),
+            stretch_frac=max(CategoryRouter.stretch_capacity_frac(fabric_stretch, product_name),
+                             float(design_stretch or 0.0)))
 
         # --- Gerçek vücut ---
         torso_zone_rows = [z[1] for z in zones if z[4] > 0]
@@ -475,7 +461,8 @@ class FitHeatmapNode:
                 cv2.ellipse(layer, (cx, cy), b_ax, 0, 0, 360, (150, 110, 40), -1, cv2.LINE_AA)  # vücut
             else:
                 cv2.ellipse(layer, (cx, cy), b_ax, 0, 0, 360, (150, 110, 40), -1, cv2.LINE_AA)
-                cv2.ellipse(layer, (cx, cy), g_ax, 0, 0, 360, (40, 40, 230), -1, cv2.LINE_AA)   # sıkıştırma
+                # sıkıştırma: rengi etkin bolluktan (esneyen kumaşta 'Tam / Saran' sarı; sabit kırmızı yazıyla çelişiyordu)
+                cv2.ellipse(layer, (cx, cy), g_ax, 0, 0, 360, col, -1, cv2.LINE_AA)
             panel = cv2.addWeighted(layer, 0.85, panel, 0.15, 0)
             cv2.ellipse(panel, (cx, cy), b_ax, 0, 0, 360, (255, 200, 30), max(1, int(2 * s)), cv2.LINE_AA)
             cv2.ellipse(panel, (cx, cy), g_ax, 0, 0, 360, (255, 255, 255), max(1, int(2 * s)), cv2.LINE_AA)

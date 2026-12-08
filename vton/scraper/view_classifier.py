@@ -16,12 +16,14 @@ import numpy as np
 # MediaPipe Pose landmark indeksleri
 NOSE, L_EYE, R_EYE = 0, 2, 5
 L_SH, R_SH, L_HIP, R_HIP = 11, 12, 23, 24
+L_ELB, R_ELB, L_WRI, R_WRI = 13, 14, 15, 16
 L_ANK, R_ANK, L_HEEL, R_HEEL = 27, 28, 29, 30
 
 FLAT_LAY_SIGMA_MAX = 15.0   # kenar çerçevesi std < 15 → düz zemin (spec)
 BORDER_PX = 10
 SIDE_RATIO_MAX = 0.42       # omuz genişliği / gövde boyu; yan profilde omuzlar üst üste biner
 VIS_MIN = 0.5
+RAISED_ARM_PENALTY = 15.0   # bilek dirsekten yukarıda (çanta askısı, saç, poz): kol kıyafetin önünü/omzunu kapatır
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,10 @@ def classify_landmarks(lm: np.ndarray, width: int, height: int) -> Optional[View
     full_body = bool(float(vis[[L_ANK, R_ANK]].mean()) >= VIS_MIN and hips_ok)
     core_vis = float(vis[[L_SH, R_SH, L_HIP, R_HIP]].mean())
     score = core_vis * 60.0 + (40.0 if full_body else 0.0) + (10.0 * face_vis if view == "front" else 0.0)
+    # Kalkık kol kıyafetin omuz/göğüs bölgesini kapatır → ayıklamada doldurma lekesi; kolları aşağıda kare yeğlenir
+    for elb, wri in ((L_ELB, L_WRI), (R_ELB, R_WRI)):
+        if min(vis[elb], vis[wri]) >= VIS_MIN and ys[wri] < ys[elb]:
+            score -= RAISED_ARM_PENALTY
     return ViewResult(view, full_body, round(score, 3), 0.0, ratio, face_vis)
 
 

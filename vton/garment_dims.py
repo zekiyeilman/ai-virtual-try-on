@@ -1,11 +1,11 @@
-"""Kıyafet ölçüsü kaynağı: ürünün gerçek beden tablosu → Çapa + Kademe → ML düzeltme → fizik tahmini.
+"""Kıyafet ölçüsü kaynağı: ürünün gerçek beden tablosu → Manken Bedeni + Beden Farkı → ML düzeltme → fizik tahmini.
 
 `CategoryRouter` her beden için kıyafetin 3B çevrelerini ve boyunu fizik kuralıyla (beden referans vücudu +
 kalıp bolluğu) üretir. `GarmentDimsResolver` bu değerleri, elde varsa daha güvenilir bir kaynakla değiştirir:
 
 1. **Ürün ölçü tablosu** (ör. DeFacto ürün sayfası): seçilen bedenin GERÇEK düz ölçüleri (çevre = 2 × düz en).
-2. **Çapa + Kademe** (`anchor_grade`): ürün fotoğrafından ve manken ölçülerinden mankenin bedenindeki ölçü
-   (çapa) tahmin edilir, öğrenilmiş beden aralığıyla (kademe) seçilen bedene taşınır. Manken ölçüsü + fotoğraf
+2. **Manken Bedeni + Beden Farkı** (`anchor_grade`): ürün fotoğrafından ve manken ölçülerinden mankenin bedenindeki ölçü
+   (manken bedeninin ölçüsü) tahmin edilir, öğrenilmiş beden farkıyla seçilen bedene taşınır. Manken ölçüsü + fotoğraf
    gerekir (Trendyol / DeFacto ürünleri; elle yüklenen kıyafette yok).
 3. **ML düzeltme** (`fit_learning`): fizik tahmini + öğrenilmiş sistematik sapma.
 4. **Fizik**: değişiklik yok.
@@ -35,7 +35,7 @@ ANCHOR_MEASURES = {"upper_body": ("chest_3d", "length_cm"),
                    "full_body": ("chest_3d", "waist_3d", "hips_3d", "length_cm")}
 
 SOURCE_TABLE = "ürün ölçü tablosu"
-SOURCE_ANCHOR = "Çapa + Kademe"
+SOURCE_ANCHOR = "Manken Bedeni + Beden Farkı"
 SOURCE_ML = "ML düzeltme"
 SOURCE_PHYSICS = "fizik tahmini"
 
@@ -84,7 +84,7 @@ def _photo_features(path: str, mtime: float, height_cm: Optional[float], categor
         return {}
     r = measure_garment_on_model(img, height_cm, category)
     if not r.get("ok") or r.get("quality", 0) < MIN_QUALITY:
-        print(f"[GarmentDims] Referans fotoğraf ölçüme uygun değil (kalite={r.get('quality')}); fotoğrafsız çapa.")
+        print(f"[GarmentDims] Referans fotoğraf ölçüme uygun değil (kalite={r.get('quality')}); fotoğrafsız tahmin.")
         return {}
     return {f"ph_{k}": v for k, v in r.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
 
@@ -139,7 +139,7 @@ def pick_table_row(size_table: Dict[str, Dict[str, float]], size: str):
 
 class GarmentDimsResolver:
     """model_meta: mankenin ölçüleri {height_cm, chest_cm, waist_cm, hip_cm, worn_size} (ürün kaydından ya da
-    Trendyol kalibrasyonundan); ref_photo: manken fotoğrafı (olcu_ref.jpg). İkisi de varsa Çapa + Kademe çalışır."""
+    Trendyol kalibrasyonundan); ref_photo: manken fotoğrafı (olcu_ref.jpg). İkisi de varsa Manken Bedeni + Beden Farkı çalışır."""
 
     def __init__(self, product_record: Optional[dict] = None, use_ml: bool = True, model_path: Path = MODEL_PATH,
                  model_meta: Optional[dict] = None, ref_photo: Optional[str] = None,
@@ -147,6 +147,7 @@ class GarmentDimsResolver:
         rec = product_record or {}
         self.size_table = rec.get("size_table") or {}
         self.product_name = rec.get("product_name")
+        self.use_ml = use_ml   # kapalıyken öğrenilmiş hiçbir düzeltme (fizik sapma düzeltmesi dahil) uygulanmaz
         self.model = load_correction_model(model_path) if use_ml else None
         self.anchor = load_anchor_model(anchor_path) if use_ml else None
         meta = dict(model_meta or {})
@@ -206,7 +207,7 @@ class GarmentDimsResolver:
             try:
                 photo = _photo_features(self.ref_photo, Path(self.ref_photo).stat().st_mtime,
                                         self.model_meta.get("height_cm"), cat)
-            except Exception as e:  # fotoğraf ölçümü başarısızsa fotoğrafsız çapa
+            except Exception as e:  # fotoğraf ölçümü başarısızsa fotoğrafsız tahmin
                 print(f"[GarmentDims] Fotoğraf ölçümü atlandı: {e}")
         embedding = None
         if self.ref_photo:
@@ -249,7 +250,7 @@ class GarmentDimsResolver:
         return {k: (v * 2.0 if k != "length_cm" else v) for k, v in zip(keys, self.model.correct(rows))}
 
     def waist_at_worn(self, route) -> Optional[float]:
-        """Mankenin giydiği bedendeki kemer ÇEVRESİ (cm): ürün tablosu, yoksa son tahminden kademeyle geri taşıma."""
+        """Mankenin giydiği bedendeki kemer ÇEVRESİ (cm): ürün tablosu, yoksa son tahminden beden farkıyla geri taşıma."""
         from .category_router import CategoryRouter
         from .scraper.defacto import map_measurements
 
@@ -285,6 +286,21 @@ class GarmentDimsResolver:
         fit = _FIT_CANON[CategoryRouter.fit_key_of(fit_type)]
         out = dict(physics)
         src = {k: SOURCE_PHYSICS for k in physics}
+        # Fizik yedek tahmini: grup başına öğrenilmiş sapma düzeltmesi (yalnız CV'de isabeti artıran gruplar).
+        # Öğrenen modellere giden `physics` ham kalır (eğitimdeki öznitelikle aynı olsun).
+        try:
+            from .physics_calibration import calibrate, load_calibration
+
+            groups = load_calibration() if self.use_ml else {}
+            if groups:
+                for k in ANCHOR_MEASURES.get(route.canonical_category, ()):
+                    flat = physics[k] if k == "length_cm" else physics[k] / 2.0
+                    cal = calibrate(route.canonical_category, FLAT_OF[k], fit, flat, groups)
+                    if cal is not None and cal != flat:
+                        out[k] = cal if k == "length_cm" else 2.0 * cal
+                        src[k] = SOURCE_PHYSICS + " (sapması düzeltilmiş)"
+        except Exception as e:
+            print(f"[GarmentDims] Fizik düzeltmesi atlandı: {e}")
 
         if self.model is not None:
             try:
@@ -294,10 +310,12 @@ class GarmentDimsResolver:
                 print(f"[GarmentDims] ML düzeltme atlandı: {e}")
         if self.anchor_ready:
             try:
+                # manken fotoğrafı yoksa fotoğraf/gömme öznitelikleri boş, kNN 'tipik komşu': düşük güven etiketi
+                lbl = SOURCE_ANCHOR if self.ref_photo else f"{SOURCE_ANCHOR} (fotoğrafsız: düşük güven)"
                 for k, v in self._anchor_estimate(route, fit, gender, size_step, physics, fabric_stretch).items():
-                    out[k], src[k] = v, SOURCE_ANCHOR
+                    out[k], src[k] = v, lbl
             except Exception as e:
-                print(f"[GarmentDims] Çapa + Kademe atlandı: {e}")
+                print(f"[GarmentDims] Manken Bedeni + Beden Farkı atlandı: {e}")
         estimate, est_src = dict(out), dict(src)
 
         table: Dict[str, float] = {}

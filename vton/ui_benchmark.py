@@ -25,9 +25,9 @@ from .scraper.defacto import DEFACTO_DATASET_DIR
 
 OUT_DIR = PROJECT_ROOT / "out" / "benchmark"
 CATEGORY_TR = {"upper_body": "Üst giyim", "lower_body": "Alt giyim", "full_body": "Elbise/Tulum"}
-METHOD_COLORS = {"physics": "#94a3b8", "ml": "#f59e0b", "anchor_nophoto": "#818cf8", "anchor_photo": "#4f46e5",
+METHOD_COLORS = {"physics": "#94a3b8", "physics_cal": "#64748b", "ml": "#f59e0b", "anchor_nophoto": "#818cf8", "anchor_photo": "#4f46e5",
                  "anchor_emb": "#0d9488", "anchor_names": "#0891b2", "anchor_names_knn": "#059669"}
-METHOD_NAMES = {"physics": "Fizik (eski)", "ml": "ML düzeltme", "anchor_photo": "Çapa + Kademe (yeni)"}
+METHOD_NAMES = {"physics": "Fizik (eski)", "ml": "ML düzeltme", "anchor_photo": "Manken Bedeni + Beden Farkı (yeni)"}
 
 CSS = """
 .acc-cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:4px 0 8px}
@@ -147,8 +147,11 @@ def goal_panel(methods: Dict[str, object]) -> str:
             "</div></div>")
     foot = (f"<div style='font-size:12px;opacity:.75;margin-top:6px'>Kırmızı kesikli çizgi = hedef %{target:.0f}. "
             f"{methods.get('n_products')} ürün · {methods.get('n_rows')} ölçüm · fotoğraf ölçümü "
-            f"{methods.get('photo_ok_products')} üründe geçerli. Sonuçlar 5 katlı ürün bazlı çapraz doğrulama: "
-            "her ürün, onu hiç görmemiş bir modelle tahmin edildi.</div>")
+            f"{methods.get('photo_ok_products')} üründe geçerli. "
+            + ("Sonuçlar 5 katlı kalıp bazlı çapraz doğrulama: her ürün, onu ve aynı ölçü tablosunu paylaşan "
+               "ürünleri (renk varyantları, ortak kalıp) hiç görmemiş bir modelle tahmin edildi.</div>"
+               if methods.get("cv_group") == "pattern" else
+               "Sonuçlar 5 katlı ürün bazlı çapraz doğrulama: her ürün, onu hiç görmemiş bir modelle tahmin edildi.</div>"))
     return expl + "".join(bars) + foot
 
 
@@ -324,7 +327,7 @@ def train_model(progress=gr.Progress()):
     m = rep["methods"]
     md = "| Yöntem | ±%5 isabet | Ort. % doğruluk | Ort. hata |\n|---|---|---|---|\n" + "".join(
         f"| {x['name']} | %{x['hit5_pct']} | %{x['pct_accuracy']} | {x['mae_cm']} cm |\n" for x in m["methods"])
-    md += "\nSanal Kabin, ölçü tablosu olmayan ürünlerde **Çapa + Kademe** tahminini kullanır (tablo varsa gerçek tablo)."
+    md += "\nSanal Kabin, ölçü tablosu olmayan ürünlerde **Manken Bedeni + Beden Farkı** tahminini kullanır (tablo varsa gerçek tablo)."
     return md, goal_panel(m), method_bar_figure(m)
 
 
@@ -353,7 +356,7 @@ def product_detail(pid: Optional[str]):
         new = oof.get((str(r["size_raw"]), r["measure"]))
         table_rows.append({
             "Beden": r["size_raw"], "Ölçü": MEASURE_TR.get(r["measure"], r["measure"]),
-            "DeFacto gerçek (cm)": r["gt_cm"], "Çapa+Kademe (cm)": new, "±%5 yeni": mark(new, r["gt_cm"]),
+            "DeFacto gerçek (cm)": r["gt_cm"], "Manken Bedeni + Beden Farkı (cm)": new, "±%5 yeni": mark(new, r["gt_cm"]),
             "Fizik (cm)": r["pred_cm"], "±%5 eski": "✓" if r["hit5"] else "✗",
         })
     mg, gg = gt["model_gt"], gt["garment_gt"]
@@ -366,8 +369,8 @@ def product_detail(pid: Optional[str]):
           f"**Manken:** {mg.get('height_cm')} cm · göğüs/bel/kalça {mg.get('chest_cm')}/{mg.get('waist_cm')}/{mg.get('hip_cm')} · "
           f"giydiği beden **{mg.get('worn_size_raw') or 'belirtilmemiş'}**\n\n"
           f"**Fizik:** ±%5 isabet %{acc['hit5_pct']} · ort. hata {acc['mae_cm']} cm"
-          + (f"  ·  **Çapa+Kademe:** ±%5 isabet %{acc_new['hit5_pct']} · ort. hata {acc_new['mae_cm']} cm" if acc_new else ""))
-    md += ("\n\n<small>Çapa+Kademe sütunu dürüst tahmindir: model bu ürünü eğitimde HİÇ görmeden (çapraz doğrulama) "
+          + (f"  ·  **Manken Bedeni + Beden Farkı:** ±%5 isabet %{acc_new['hit5_pct']} · ort. hata {acc_new['mae_cm']} cm" if acc_new else ""))
+    md += ("\n\n<small>Manken Bedeni + Beden Farkı sütunu dürüst tahmindir: model bu ürünü eğitimde HİÇ görmeden (çapraz doğrulama) "
            "yalnız fotoğraf, manken ölçüleri ve kalıptan tahmin etti.</small>")
     pm = pdir / "photo_measure.json"
     if pm.exists():
@@ -381,19 +384,30 @@ def product_detail(pid: Optional[str]):
 # ---------------------------------------------------------------------------
 # Sekme düzeni
 # ---------------------------------------------------------------------------
-def crawl_status() -> str:
+def crawl_status(site: str = "defacto") -> str:
     from .crawl_monitor import status_html
-    return status_html()
+    return status_html(site)
 
 
-def crawl_start_fn() -> str:
+def crawl_start_fn(site: str = "defacto") -> str:
     from .crawl_monitor import start_crawl
-    return start_crawl()
+    return start_crawl(site)
 
 
-def crawl_stop_fn() -> str:
+def crawl_stop_fn(site: str = "defacto") -> str:
     from .crawl_monitor import stop_crawl
-    return stop_crawl()
+    return stop_crawl(site)
+
+
+def _crawl_panel(title: str) -> tuple:
+    """Bir sitenin tarama paneli (durum + Başlat/Durdur); bileşenler olaylara build_benchmark_tab'da bağlanır."""
+    gr.Markdown(f"#### 📡 Tüm katalog taraması ({title})")
+    html_box = gr.HTML()
+    with gr.Row():
+        start = gr.Button("▶ Başlat / Devam et", size="sm")
+        stop = gr.Button("■ Durdur", size="sm", variant="stop")
+    msg = gr.Markdown()
+    return html_box, start, stop, msg
 
 
 def build_benchmark_tab(demo: gr.Blocks) -> None:
@@ -412,21 +426,18 @@ def build_benchmark_tab(demo: gr.Blocks) -> None:
                                         label="Manken fotoğrafından vücut ölçüsünü de hesapla (yavaş)")
                 calc_btn = gr.Button("② Doğruluğu Hesapla", variant="secondary", scale=1)
                 train_btn = gr.Button("③ Modelleri Eğit", variant="primary", scale=1)
-            gr.Markdown("#### Ölçü başına isabet: eski fizik → ML → Çapa + Kademe")
+            gr.Markdown("#### Ölçü başına isabet: eski fizik → ML → Manken Bedeni + Beden Farkı")
             chart = gr.Plot(show_label=False)
             train_md = gr.Markdown()
             with gr.Accordion("Ayrıntılı tablolar (fizik tahmini)", open=False):
                 by_measure = gr.HTML()
                 by_fit = gr.HTML()
         with gr.Column(scale=2):
-            gr.Markdown("#### 📡 Tüm katalog taraması (DeFacto)")
-            crawl_html = gr.HTML()
-            with gr.Row():
-                crawl_start = gr.Button("▶ Başlat / Devam et", size="sm")
-                crawl_stop = gr.Button("■ Durdur", size="sm", variant="stop")
-            crawl_msg = gr.Markdown()
-            gr.Markdown("<small>Tarama ayrı bir süreçtir: arayüzü kapatsan da sürer, panel 15 sn'de bir yenilenir. "
-                        "Çocuk ürünleri ve veri setindekiler atlanır; site engellerse durur.</small>")
+            panels = {"defacto": _crawl_panel("DeFacto"), "koton": _crawl_panel("Koton")}
+            gr.Markdown("<small>Her tarama ayrı bir süreçtir: arayüzü kapatsan da sürer, paneller 15 sn'de bir "
+                        "yenilenir. Çocuk ürünleri ve veri setindekiler atlanır; site engellerse durur. Koton ürünleri "
+                        "aynı veri setine <code>koton_&lt;no&gt;</code> adıyla girer (eğitim ikisini birlikte kullanır). "
+                        "4 GB ekran kartında ikisini aynı anda çalıştırmak bellek yetmezliği yapabilir.</small>")
             crawl_timer = gr.Timer(15)
             with gr.Accordion("① Veri Topla (DeFacto)", open=False):
                 ds_info = gr.Markdown()
@@ -461,10 +472,14 @@ def build_benchmark_tab(demo: gr.Blocks) -> None:
     view_outputs = [goal, status, by_measure, by_fit, chart, ds_info, ds_table]
     demo.load(refresh_view, None, view_outputs)
     demo.load(search_products, [query], [*radios, found])
-    demo.load(crawl_status, None, [crawl_html])
-    crawl_timer.tick(crawl_status, None, [crawl_html])
-    crawl_start.click(crawl_start_fn, None, [crawl_msg]).then(crawl_status, None, [crawl_html])
-    crawl_stop.click(crawl_stop_fn, None, [crawl_msg]).then(crawl_status, None, [crawl_html])
+    from functools import partial
+
+    for site, (crawl_html, crawl_start, crawl_stop, crawl_msg) in panels.items():
+        status_fn = partial(crawl_status, site)
+        demo.load(status_fn, None, [crawl_html])
+        crawl_timer.tick(status_fn, None, [crawl_html])
+        crawl_start.click(partial(crawl_start_fn, site), None, [crawl_msg]).then(status_fn, None, [crawl_html])
+        crawl_stop.click(partial(crawl_stop_fn, site), None, [crawl_msg]).then(status_fn, None, [crawl_html])
     calc_btn.click(compute_accuracy, [with_body], view_outputs)
     collect_btn.click(collect_data, [cats, limit, delay], [collect_log]).then(refresh_view, None, view_outputs)
     train_btn.click(train_model, None, [train_md, goal, chart])

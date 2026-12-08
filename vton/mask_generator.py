@@ -476,6 +476,7 @@ class AnatomicalMaskGenerator:
         is_side_profile: bool = False,
         is_back_view: bool = False,
         seg_map: Optional[np.ndarray] = None,
+        garment_anchors: Optional[Dict[str, object]] = None,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Construct paired (src_pts, dst_pts) TPS control points:
@@ -713,11 +714,23 @@ class AnatomicalMaskGenerator:
                 overhang_l_px = max(8.0, (src_torso_l - src_cuff_l) * scale_x_top * sleeve_size_mult)
                 overhang_r_px = max(8.0, (src_cuff_r - src_torso_r) * scale_x_top * sleeve_size_mult)
 
+                # Mankenli ürün fotoğrafı: mankenin omuz eklemleri kullanıcının omuz eklemlerine gelir, omuz payı aynı
+                # oranla dışa taşınır (yaka = omuz ortası). Silüetin alt gövde kenarı 3/4 pozda / dökülen etekte
+                # omzun altında değildir: kıyafetin boş bölgesi omza eşlenip omuz açık kalıyordu.
+                collar_x, src_sh_l, src_sh_r = gw * 0.50, src_torso_l, src_torso_r
+                sh_anchor = (garment_anchors or {}).get("shoulders")
+                if sh_anchor and len(sh_anchor) == 2:
+                    a_l, a_r = sorted((float(sh_anchor[0][0]) * gw, float(sh_anchor[1][0]) * gw))
+                    k_src = (a_r - a_l) / max(sh_right_x - sh_left_x, 1.0)
+                    if a_r - a_l > gw * 0.15 and k_src > 0:
+                        collar_x = 0.5 * (a_l + a_r)
+                        src_sh_l = float(np.clip(a_l - (sh_left_x - sh_dst_lx) * k_src, 0.0, gw - 1.0))
+                        src_sh_r = float(np.clip(a_r + (sh_dst_rx - sh_right_x) * k_src, 0.0, gw - 1.0))
                 src_pts = np.array(
                     [
-                        [gw * 0.50, gh * 0.04],       # Collar
-                        [src_torso_l, gh * 0.12],     # Left shoulder seam
-                        [src_torso_r, gh * 0.12],     # Right shoulder seam
+                        [collar_x, gh * 0.04],        # Collar
+                        [src_sh_l, gh * 0.12],        # Left shoulder seam
+                        [src_sh_r, gh * 0.12],        # Right shoulder seam
                         [src_cuff_l, gh * 0.42],      # Left outer sleeve cuff
                         [src_cuff_r, gh * 0.42],      # Right outer sleeve cuff
                         [src_torso_l, gh * 0.44],     # Left underarm torso seam
@@ -1338,6 +1351,7 @@ class AnatomicalMaskGenerator:
         is_side_profile: bool = False,
         is_back_view: bool = False,
         seg_map: Optional[np.ndarray] = None,
+        garment_anchors: Optional[Dict[str, object]] = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         clean_garment, base_color_bgr = self.decontaminate_garment_edges(garment_bgra)
         ys, xs = np.where(clean_garment[:, :, 3] > 15)
@@ -1354,6 +1368,7 @@ class AnatomicalMaskGenerator:
             is_side_profile=is_side_profile,
             is_back_view=is_back_view,
             seg_map=seg_map,
+            garment_anchors=garment_anchors,
         )
         # Lower-body trousers (front/back views): two independent leg panels (Bipedal Warping)
         # so the crotch/inseam region follows the real leg landmarks instead of being flattened
@@ -1871,6 +1886,40 @@ class AnatomicalMaskGenerator:
         self.last_declothing_stats = stats
         return declothed_bgr, stats
 
+    @staticmethod
+    def _side_base_color(base_color_bgr: np.ndarray) -> np.ndarray:
+        """Yan görünüşte kıyafet rengi: aynı çalıştırmadaki ön düz zemin kıyafeti (baskı hariç kumaş medyanı).
+        Yan ürün fotoğrafı çoğunlukla farklı ışıkta manken fotoğrafıdır; renk ancak yakınsa (aynı ürün) değiştirilir."""
+        try:
+            from vton.inference_api import _garment_pixels, garment_base_lab
+            from vton.paths import goruntu
+
+            p = goruntu("temp_garment_extracted_on.png")
+            img = cv2.imread(p, cv2.IMREAD_UNCHANGED) if os.path.exists(p) else None
+            if img is None:
+                return base_color_bgr
+            bgr, fab = _garment_pixels(img)
+            lab = np.asarray(garment_base_lab(bgr, fab), np.uint8).reshape(1, 1, 3)
+            front = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR).reshape(3).astype(np.float32)
+            return front if float(np.linalg.norm(front - base_color_bgr)) < 45.0 else base_color_bgr
+        except Exception:
+            return base_color_bgr
+
+    def _render_side_upper(self, plate_bgr, seg_map, pose_landmarks, base_color_bgr, y_hem, em, scale_spec, lm, w, h):
+        from vton.side_upper import render_side_upper
+
+        nose = pose_landmarks.landmark[0]
+        pts = {"nose": np.array([nose.x * w, nose.y * h], np.float32),
+               "l_sh": lm["left_shoulder"], "r_sh": lm["right_shoulder"], "l_el": lm["left_elbow"],
+               "r_el": lm["right_elbow"], "l_wr": lm["left_wrist"], "r_wr": lm["right_wrist"],
+               "l_hip": lm["left_hip"], "r_hip": lm["right_hip"]}
+        try:
+            return render_side_upper(plate_bgr, seg_map, pts, self._side_base_color(base_color_bgr), float(y_hem), em,
+                                     CategoryRouter.fit_key_of(getattr(scale_spec, "fit_type", "")))
+        except Exception as e:  # yeni yan çizim hata verirse eski sentez yedektir
+            print(f"[SideUpper] yan çizim atlandı: {e}")
+            return None
+
     def synthesize_vectorized_upper_vton(
         self,
         user_bgr: np.ndarray,
@@ -1935,6 +1984,13 @@ class AnatomicalMaskGenerator:
         )
 
         clean_garment, base_color_bgr = self.decontaminate_garment_edges(garment_bgra)
+        if orientation == "side":
+            side = self._render_side_upper(declothed_bgr, seg_map, pose_landmarks, base_color_bgr, y_hem, em,
+                                           scale_spec, lm, w, h)
+            if side is not None:
+                mask_rgba = np.zeros((h, w, 4), dtype=np.uint8)
+                mask_rgba[side[1] > 0] = 255
+                return side[0], mask_rgba
         gy, gx = np.where(clean_garment[:, :, 3] > 15)
         crop_g = (
             clean_garment[np.min(gy) : np.max(gy) + 1, np.min(gx) : np.max(gx) + 1]
@@ -3327,6 +3383,209 @@ class AnatomicalMaskGenerator:
     # -----------------------------------------------------------------------
     # IDM-VTON Diffusion Inputs (mask + person-init) per category
     # -----------------------------------------------------------------------
+    def _compose_real_upper(self, plate_bgr: np.ndarray, warped_bgra: np.ndarray, seg_map: np.ndarray,
+                            pose_landmarks, orientation: str, synth_mask_u8: np.ndarray,
+                            user_bgr: np.ndarray, fit_key: str = "regular") -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """TPS ile bükülmüş gerçek üst giysiyi, eski kıyafeti silinmiş plakaya fiziksel kurallarla yerleştirir.
+
+        1. Vücuttan dar olamaz: gövde satırlarında kıyafet, vücudun (eski giysi / elbise / bel) yatay sınırından
+           dar kalıyorsa satır yatayda esnetilir (kumaş gerilip vücudu sarar; altından eski giysi görünmez).
+        2. Önde kalanlar: saç; önde yüz/boyun, ön kol ve eller (yön kurallarıyla, sentezle aynı).
+        Bükme bozuksa (alan sentez maskesinin 0,4–3 katı dışında) None döner → sentez kullanılır.
+        Dönüş: (görüntü BGR, maske RGBA)."""
+        h, w = plate_bgr.shape[:2]
+        if warped_bgra is None or warped_bgra.shape[:2] != (h, w):
+            return None
+        alpha = warped_bgra[:, :, 3].astype(np.float32) / 255.0
+        area, synth_area = float((alpha > 0.5).sum()), float((synth_mask_u8 > 127).sum())
+        if synth_area < 100 or not (0.4 * synth_area <= area <= 3.0 * synth_area):
+            return None
+
+        # 1. vücut genişliğine esnetme (yalnız gövde satırları; kol satırlarında kıyafet zaten geniştir)
+        lm = self.router.extract_category_landmarks(pose_landmarks, w, h, "upper_body")
+        sh_y, hip_y = float(lm["shoulder_mid"][1]), float(lm["hip_mid"][1])
+        torso_h = max(hip_y - sh_y, 40.0)
+        body = (seg_map > 0) & ~np.isin(seg_map, [1, 2, 3, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+        g = alpha > 0.5
+        ys = np.arange(h)
+        has_g, has_b = g.any(axis=1), body.any(axis=1)
+        gL = np.where(has_g, np.argmax(g, axis=1), 0).astype(np.float32)
+        gR = np.where(has_g, w - 1 - np.argmax(g[:, ::-1], axis=1), 0).astype(np.float32)
+        bL = np.where(has_b, np.argmax(body, axis=1), w).astype(np.float32)
+        bR = np.where(has_b, w - 1 - np.argmax(body[:, ::-1], axis=1), -1).astype(np.float32)
+        margin = max(2.0, torso_h * 0.012)
+        g_w = np.where(has_g, gR - gL, 0.0)
+        g_rows = np.where(has_g)[0]
+        g_top, g_bot = (int(g_rows.min()), int(g_rows.max())) if len(g_rows) else (0, 0)
+        torso_rows = (ys >= sh_y + torso_h * 0.15) & (ys <= g_bot - torso_h * 0.04)
+        med_w = float(np.median(g_w[torso_rows & has_g])) if np.any(torso_rows & has_g) else 0.0
+        # ince kenar satırları (yaka tepesi, etek ucu kenar yumuşatması) esnetilmez: çizgi gibi uzarlar
+        rows = has_g & has_b & torso_rows & (g_w >= 0.5 * med_w)
+        needL = np.where(rows, np.minimum(gL, bL - margin), gL)
+        needR = np.where(rows, np.maximum(gR, bR + margin), gR)
+        # en fazla 1,6 kat esnetme: daha genişi segmentasyon hatasıdır (arka plan / çanta vücut sanılmış)
+        max_w = 1.6 * np.maximum(g_w, 1.0)
+        over = (needR - needL) > max_w
+        cx = 0.5 * (gL + gR)
+        needL = np.where(over, np.minimum(gL, cx - 0.5 * max_w), needL)
+        needR = np.where(over, np.maximum(gR, cx + 0.5 * max_w), needR)
+        # sınırlar değil GENİŞLETME MİKTARI yumuşatılır: kıyafetsiz satırlarda sınır 0 (görsel kenarı) olduğundan
+        # sınırı yumuşatmak kenar satırlarını görselin kenarına kadar çeker (ince çizgiler)
+        k = max(15, int(torso_h * 0.12) | 1)
+        extL = np.where(rows, np.maximum(gL - needL, 0.0), 0.0).astype(np.float32)
+        extR = np.where(rows, np.maximum(needR - gR, 0.0), 0.0).astype(np.float32)
+        extL = cv2.GaussianBlur(extL.reshape(-1, 1), (1, k), k / 4.0).ravel()
+        extR = cv2.GaussianBlur(extR.reshape(-1, 1), (1, k), k / 4.0).ravel()
+        newL = np.where(has_g, gL - np.where(rows, np.maximum(extL, gL - needL), extL * has_g), gL)
+        newR = np.where(has_g, gR + np.where(rows, np.maximum(extR, needR - gR), extR * has_g), gR)
+        newL, newR = np.minimum(newL, gL), np.maximum(newR, gR)
+        if np.any((newL < gL - 0.5) | (newR > gR + 0.5)):
+            grid_x = np.broadcast_to(np.arange(w, dtype=np.float32)[None, :], (h, w))
+            span_new = np.maximum(newR - newL, 1.0)[:, None]
+            map_x = gL[:, None] + (grid_x - newL[:, None]) * (np.maximum(gR - gL, 1.0)[:, None] / span_new)
+            inside = (grid_x >= newL[:, None]) & (grid_x <= newR[:, None])
+            map_x = np.where(inside, map_x, grid_x).astype(np.float32)
+            map_y = np.broadcast_to(ys.astype(np.float32)[:, None], (h, w)).astype(np.float32)
+            warped_bgra = cv2.remap(warped_bgra, map_x, map_y, interpolation=cv2.INTER_LINEAR,
+                                    borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            alpha = warped_bgra[:, :, 3].astype(np.float32) / 255.0
+
+        if orientation == "back":  # ürün fotoğrafının yaka oyuğu → giyilmiş tişörtün düz arka yakası
+            from vton.drape_shading import close_back_neckline
+
+            warped_bgra = close_back_neckline(warped_bgra, float(lm["shoulder_mid"][0]), sh_y, torso_h)
+            alpha = warped_bgra[:, :, 3].astype(np.float32) / 255.0
+
+        # 2. önde kalan parçalar (sentezdeki yön kurallarıyla aynı)
+        directives = CategoryRouter.get_masking_directives(orientation, "upper_body")
+        z = self.extract_anatomical_z_masks(user_bgr, seg_map, pose_landmarks, orientation=orientation)
+        fg = np.zeros((h, w), np.uint8)
+        if directives.get("carve_hair", False) and np.any(z["hair"] > 0):
+            hair = cv2.morphologyEx(z["hair"], cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 21)))
+            fg = cv2.bitwise_or(fg, cv2.medianBlur(hair, 19))
+        if not directives.get("solid_block_mode", False):
+            g_now = alpha > 0.5
+            for key, flag in (("face_neck", "carve_face_neck"), ("forearms", "carve_forearms"),
+                              ("hands", "carve_hands"), ("foreground_objects", "carve_foreground_objects")):
+                if not directives.get(flag, False):
+                    continue
+                part = z[key]
+                if key == "face_neck":
+                    part = self._limit_to_neck_opening(part, g_now, sh_y + 0.30 * torso_h, margin, torso_h)
+                fg = cv2.bitwise_or(fg, part)
+            if directives.get("carve_forearms", False):
+                fg = cv2.bitwise_or(fg, self._arms_below_sleeve_hem(seg_map, g_now, sh_y, torso_h, margin))
+        raw = np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
+        carved = cv2.subtract(raw, fg)
+        clean_bin, eff = self.refine_and_antialias_mask(carved, close_ksize=5, open_ksize=3, blur_ksize=5, blur_sigma=1.2)
+
+        # etek ucu altına hafif gölge, sonra harmanlama
+        sh = cv2.GaussianBlur(eff, (15, 25), 6.0)
+        sh_shift = np.zeros_like(sh)
+        sh_shift[7:, :] = sh[:-7, :]
+        under = np.clip(sh_shift - eff, 0.0, 1.0) * (1.0 - (fg > 0).astype(np.float32)) * 0.18
+        canvas = plate_bgr.astype(np.float32) * (1.0 - under[..., None])
+        # düz zemin fotoğrafının düz ışığı yerine vücut üstünde döküm gölgesi (koyu kumaşta mutlak kontrast da)
+        from vton.drape_shading import drape_shade_map
+
+        gar = warped_bgra[:, :, :3].astype(np.float32)
+        sel = eff > 0.5
+        shade = drape_shade_map(sel, float(lm["left_shoulder"][0]), float(lm["right_shoulder"][0]), sh_y, torso_h,
+                                orientation, fit_key)
+        lum = float(gar[sel].mean()) if np.any(sel) else 128.0
+        gar = gar * shade[..., None] + ((shade - 1.0) * 70.0 * (1.0 - lum / 255.0))[..., None]
+        out = canvas * (1.0 - eff[..., None]) + gar * eff[..., None]
+        mask_rgba = np.zeros((h, w, 4), np.uint8)
+        mask_rgba[clean_bin > 0] = [255, 255, 255, 255]
+        return np.clip(out, 0, 255).astype(np.uint8), mask_rgba
+
+    @staticmethod
+    def _limit_to_neck_opening(part_u8: np.ndarray, garment: np.ndarray, band_bottom: float, tol: float,
+                               torso_h: float = 0.0) -> np.ndarray:
+        """Yüz/boyun oymasını yeni kıyafetin ön yakasıyla sınırlar.
+
+        SegFormer açık dekolteyi (eski askılı/kayık yaka) "yüz" etiketiyle verir; yakası kapalı yeni tişörtte
+        bu deri yakanın ALTINDA kalır → oyma yalnız yaka açıklığının içinde uygulanır, yaka kesilmez.
+        Yaka açıklığı = (a) kıyafette gerçekten boş olan üst bant (sütun başına en alt boş satır, +tol) ve
+        (b) ön yaka oyuğu: ürün fotoğrafında boynun arkasındaki iç yaka kumaşı kıyafete dahildir (delik yok),
+        oysa boyun bu kumaşın önündedir. Kıyafet üst kenarının altında, boyun genişliğinde, ~%9 gövde boyu
+        derinliğinde yarım elips (yuvarlak yaka) oyulabilir sayılır."""
+        h, w = garment.shape
+        g = cv2.morphologyEx(garment.astype(np.uint8), cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+        ys = np.arange(h, dtype=np.float32)[:, None]
+        band = (np.arange(h) < int(np.clip(band_bottom, 1, h)))[:, None]
+        empty = (g == 0) & band
+        has = empty.any(axis=0)
+        bottom = np.where(has, h - 1 - np.argmax(empty[::-1], axis=0), -1).astype(np.float32)
+        allowed = ys <= (bottom + tol)[None, :]
+        part = part_u8 > 0
+        col_has_g = g.any(axis=0)
+        if torso_h > 0 and np.any(part) and np.any(col_has_g):
+            top = np.where(col_has_g, np.argmax(g, axis=0), h).astype(np.float32)
+            # boyun: kıyafet üst kenarının hemen üstündeki satırda yüz/boyun maskesinin genişliği ve ortası
+            cols = np.where(col_has_g & part.any(axis=0))[0]
+            if len(cols):
+                y_ref = int(np.clip(np.median(top[cols]) - 0.02 * torso_h, 0, h - 1))
+                xs = np.where(part[y_ref])[0]
+                if len(xs) >= 3:
+                    cx = 0.5 * (xs.min() + xs.max())
+                    half = float(np.clip(0.5 * (xs.max() - xs.min()), 0.08 * torso_h, 0.16 * torso_h))
+                    u = np.clip((np.arange(w, dtype=np.float32) - cx) / half, -1.0, 1.0)
+                    depth = np.where(np.abs(np.arange(w) - cx) < half, 0.09 * torso_h * np.sqrt(1.0 - u * u), -1.0)
+                    allowed |= ys <= (top + depth.astype(np.float32))[None, :]
+        return np.where(allowed, part_u8, 0).astype(np.uint8)
+
+    @staticmethod
+    def _arms_below_sleeve_hem(seg_map: np.ndarray, garment: np.ndarray, sh_y: float, torso_h: float,
+                               tol: float) -> np.ndarray:
+        """Yen ağzının altında kalan çıplak kol önde kalır (kıyafetin gövdesi kolun arkasındadır).
+
+        Satır başına kolun dış kenarı kıyafetin dışına taşıyorsa o satır yenle örtülü değildir. Yen ağzı =
+        omuzdan aşağıda, sonraki ~%3 gövde boyu boyunca örtüsüz kalan ilk satır; kolun bu satırdan aşağısı
+        oyulur. Önkol maskesi dirsekten başladığı için aradaki üst kol eskiden kıyafetin altında kalıyordu
+        (kol altında dikdörtgen basamak). Yen satırları (kıyafetin gövde kenarından dışarı taşan satırlar) hiç
+        oyulmaz: kol yenden kalınsa da yen kolun önündedir. Kolsuz kıyafette kolun tamamı önde kalır."""
+        h, w = garment.shape
+        out = np.zeros((h, w), np.uint8)
+        has_g = garment.any(axis=1)
+        if not np.any(has_g):
+            return out
+        gL = np.where(has_g, np.argmax(garment, axis=1), w)
+        gR = np.where(has_g, w - 1 - np.argmax(garment[:, ::-1], axis=1), -1)
+        cx = float(np.median(0.5 * (gL + gR)[has_g]))
+        ys = np.arange(h)
+        k = max(3, int(torso_h * 0.03))
+        # gövde kenarı referansı (bel-kalça arası) ve yen satırları: kenar bundan belirgin biçimde dışarıda
+        ref_rows = has_g & (ys > sh_y + 0.55 * torso_h) & (ys < sh_y + 0.85 * torso_h)
+        if not np.any(ref_rows):
+            ref_rows = has_g
+        refL, refR = float(np.median(gL[ref_rows])), float(np.median(gR[ref_rows]))
+        upper = has_g & (ys > sh_y - 0.1 * torso_h) & (ys < sh_y + 0.6 * torso_h)
+        for lab in (14, 15):
+            arm = seg_map == lab
+            if np.count_nonzero(arm) < 200:
+                continue
+            rows_has = arm.any(axis=1)
+            if float(np.mean(np.where(arm)[1])) < cx:
+                outer = np.argmax(arm, axis=1)
+                covered = has_g & (gL <= outer + tol)
+                sleeve = upper & (gL < refL - 0.04 * torso_h)
+            else:
+                outer = w - 1 - np.argmax(arm[:, ::-1], axis=1)
+                covered = has_g & (gR >= outer - tol)
+                sleeve = upper & (gR > refR + 0.04 * torso_h)
+            sleeve_bottom = int(np.where(sleeve)[0].max()) if np.any(sleeve) else int(sh_y)
+            unc = (rows_has & ~covered & (ys > max(sh_y, sleeve_bottom))).astype(np.uint8).reshape(-1, 1)
+            # pencerenin tamamı örtüsüz olmalı (kolun bittiği satırlar sayılmaz → sınır değeri 1)
+            persist = cv2.erode(unc, np.ones((k, 1), np.uint8), anchor=(0, 0), borderType=cv2.BORDER_CONSTANT,
+                                borderValue=1).ravel() > 0
+            cand = np.where(persist & rows_has)[0]
+            if len(cand) == 0:
+                continue
+            hem = int(cand.min())
+            out[hem:][arm[hem:]] = 255
+        return out
+
     @staticmethod
     def _robust_waist_line(col_top_y: np.ndarray, col_has: np.ndarray) -> np.ndarray:
         """Kıyafetin üst kenarı (bel çizgisi) için sütun başına düzgün bir eğri (delikleri dışlayan).
@@ -3531,6 +3790,7 @@ class AnatomicalMaskGenerator:
         seg_map: Optional[np.ndarray] = None,
         is_side_profile: bool = False,
         is_back_view: bool = False,
+        garment_anchors: Optional[Dict[str, object]] = None,
     ) -> Dict[str, object]:
         """
         Prepare everything the diffusion stage (IDM-VTON `TryonPipeline`) and vectorized renderer need:
@@ -3562,6 +3822,7 @@ class AnatomicalMaskGenerator:
             is_side_profile=(orientation == "side"),
             is_back_view=(orientation == "back"),
             seg_map=seg_map,
+            garment_anchors=garment_anchors,
         )
 
         cat = scale_spec.canonical_category
@@ -3575,6 +3836,14 @@ class AnatomicalMaskGenerator:
                 is_side_profile=(orientation == "side"),
                 is_back_view=(orientation == "back"),
             )
+            if orientation in ("front", "back"):
+                # Ön/arka: kıyafetin GERÇEK fotoğrafı (TPS ile bükülmüş) kullanılır — baskı, yaka, kol, kumaş dokusu
+                # korunur. Sentez (düz renk + sabit kutudan baskı) yalnız yedektir (yan görünüş, bozuk bükme).
+                real = self._compose_real_upper(declothed_bgr, warped_garment, seg_map, pose_landmarks,
+                                                orientation, synth_mask_rgba[:, :, 0], user_bgr,
+                                                CategoryRouter.fit_key_of(getattr(scale_spec, "fit_type", "")))
+                if real is not None:
+                    synth_bgr, synth_mask_rgba = real
         elif cat == "lower_body":
             synth_bgr, synth_mask_rgba = self.synthesize_vectorized_lower_vton(
                 user_bgr=user_bgr,

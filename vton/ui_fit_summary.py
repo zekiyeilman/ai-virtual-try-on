@@ -4,8 +4,9 @@ from __future__ import annotations
 import html
 from typing import Dict, List, Optional
 
-_SRC_SHORT = {"Çapa + Kademe": "Çapa + Kademe (fotoğraf + manken)", "ML düzeltme": "ML düzeltme",
-              "fizik tahmini": "fizik (genel kural)"}
+_SRC_SHORT = {"Manken Bedeni + Beden Farkı": "Manken Bedeni + Beden Farkı (fotoğraf + manken)", "ML düzeltme": "ML düzeltme",
+              "fizik tahmini": "fizik (genel kural)",
+              "fizik tahmini (sapması düzeltilmiş)": "fizik (genel kural, sapması düzeltilmiş)"}
 
 
 def _fmt(v) -> str:
@@ -13,7 +14,8 @@ def _fmt(v) -> str:
 
 
 def fit_summary_html(rows: List[Dict[str, object]], verdict: Optional[dict], size: str,
-                     product_name: Optional[str] = None, recommended: Optional[str] = None) -> str:
+                     product_name: Optional[str] = None, recommended: Optional[str] = None,
+                     model_look: Optional[dict] = None) -> str:
     if not rows:
         return "<div class='fit-sum'>Özet yok — önce <b>Analiz Et ve Giydir</b>.</div>"
     has_real = any(r.get("real") is not None for r in rows)
@@ -25,8 +27,15 @@ def fit_summary_html(rows: List[Dict[str, object]], verdict: Optional[dict], siz
     if recommended:
         same = str(recommended).upper() == str(size).upper()
         title += (f" · Önerilen: <b style='color:{'#16a34a' if same else '#d97706'}'>{html.escape(str(recommended))}</b>"
-                  " <small>(mankenin bedenindeki oturuşa en yakın beden)</small>")
+                  " <small>(ürünün tasarlanan bolluğu senin vücudunda)</small>")
     parts.append(f"<div style='margin-bottom:6px'>{title}</div>")
+    look = (model_look or {}).get("size")
+    if recommended and look and str(look).upper() != str(recommended).upper():
+        mc = (model_look or {}).get("model_chest")
+        who = f"göğsü {mc:g} cm olan manken" if isinstance(mc, (int, float)) else "manken"
+        parts.append(f"<div style='font-size:12px;opacity:.8;margin-bottom:6px'>Fotoğraftaki {who} "
+                     f"<b>{html.escape(str(model_look.get('worn')))}</b> giymiş; sende o kadar bol görünmesi için "
+                     f"<b>{html.escape(str(look))}</b> gerekir.</div>")
     head = ["Ölçü"]
     if has_real:
         head += ["Ürünün gerçek ölçüsü", "Bizim ölçümümüz", "Fark"]

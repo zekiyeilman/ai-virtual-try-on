@@ -31,6 +31,16 @@ from .nodes.heatmap import FitHeatmapNode
 from .paths import CALIBRATION_JSON
 
 
+def hd_replay_path(hd_output_name: str) -> Optional[str]:
+    """GPU sunucusu yokken yeniden üretim (ısı haritası, öneri): `VTON_HD_REPLAY_DIR` önceki çalıştırmanın ara
+    dosya klasörüyse (kabin_test `<ürün>_files`) o görünümün kayıtlı HD render'ı; yoksa None (normal akış)."""
+    d = os.environ.get("VTON_HD_REPLAY_DIR")
+    if not d:
+        return None
+    p = os.path.join(d, os.path.basename(hd_output_name))
+    return p if os.path.exists(p) else None
+
+
 class VTONEngine:
     def __init__(self, calibration_file: str = str(CALIBRATION_JSON)):
         models = get_global_models()
@@ -281,6 +291,34 @@ class VTONEngine:
             interpolation=cv2.INTER_AREA,
         )
 
+    def _retry_if_underfilled(self, hd_path: str, region: np.ndarray, fill_kind: str, render_kw: dict) -> None:
+        """CatVTON kıyafeti maskenin altına kadar çizmediyse (elbise baldırda bitip altı tayt) başka tohumla bir
+        kez yeniden çizer; kıyafeti maskeye daha çok yayan sonuç `hd_path`'te kalır."""
+        from .hd_mask import SHORTFALL_MAX, garment_shortfall
+        from .inference_api import CATVTON_SEED, render_with_catvton
+
+        def shortfall(path: str) -> float:
+            img = cv2.imread(path)
+            seg = self._get_user_seg_map(img) if img is not None else None
+            if seg is None:
+                return 0.0
+            if seg.shape[:2] != region.shape[:2]:
+                seg = cv2.resize(seg.astype(np.uint8), (region.shape[1], region.shape[0]),
+                                 interpolation=cv2.INTER_NEAREST)
+            return garment_shortfall(seg, region > 0, fill_kind)
+
+        first = shortfall(hd_path)
+        if first <= SHORTFALL_MAX:
+            return
+        alt = os.path.splitext(hd_path)[0] + "_retry.jpg"
+        print(f"[CatVTON] Kıyafet maskeyi doldurmadı (eksik boy %{100 * first:.0f}); farklı tohumla yeniden çiziliyor.")
+        if not render_with_catvton(output_path=alt, seed=CATVTON_SEED + 1, **render_kw):
+            return
+        second = shortfall(alt)
+        print(f"[CatVTON] Yeniden çizim eksik boyu: %{100 * second:.0f} (ilk: %{100 * first:.0f})")
+        if second < first:
+            os.replace(alt, hd_path)
+
     def _get_user_seg_map(self, user_bgr: np.ndarray) -> Optional[np.ndarray]:
         try:
             return self.models.get_semantic_map(user_bgr)
@@ -369,18 +407,6 @@ class VTONEngine:
         alpha = cv2.GaussianBlur((mask_u8 > 0).astype(np.float32), (k, k), feather_px / 3.0)[..., None]
         out = user_bgr.astype(np.float32) * (1.0 - alpha) + hd_bgr.astype(np.float32) * alpha
         return np.clip(out, 0, 255).astype(np.uint8)
-
-    def _is_same_user_as_cached_hd(self, user_bgr: np.ndarray, hd_bgr: np.ndarray) -> bool:
-        if user_bgr is None or hd_bgr is None:
-            return False
-        uh, uw = user_bgr.shape[:2]
-        if hd_bgr.shape[:2] != (uh, uw):
-            hd_bgr = cv2.resize(hd_bgr, (uw, uh), interpolation=cv2.INTER_AREA)
-        roi_h = max(16, int(uh * 0.12))
-        diff = np.mean(
-            np.abs(user_bgr[:roi_h, :, :].astype(np.float32) - hd_bgr[:roi_h, :, :].astype(np.float32))
-        )
-        return bool(diff < 18.0)
 
     # ------------------------------------------------------------------
     # Silhouette-guided, print-preserving HD size retargeting
@@ -733,10 +759,10 @@ class VTONEngine:
         return "\n".join(lines)
 
     def _apply_fit_effects(self, dressed_bgr, worn_mask, route, user_bgr, landmarks, user_measurements,
-                           fabric_stretch, cm_per_px, orientation):
+                           fabric_stretch, cm_per_px, orientation, product_name: str = ""):
         """Bol bel: pantolonun kemerle tutulduğu varsayılarak fazla çevre görünür kılınır (`fit_effects`).
         Karar (`last_waist_verdict`) rapora ve ısı haritasına gider."""
-        from .fit_effects import apply_waist_gap, band_body_circumference, waist_verdict
+        from .fit_effects import adjustable_waist, apply_waist_gap, band_body_circumference, waist_verdict
 
         self.last_waist_verdict = None
         if route.canonical_category != "lower_body" or not user_measurements or worn_mask is None:
@@ -762,12 +788,13 @@ class VTONEngine:
             band_body = u_waist + rise * (u_hip - u_waist)
         else:                  # yedek: render'daki kemer satırının iskelete göre konumu
             band_body = band_body_circumference(u_waist, u_hip, float(rows[0]), waist_y, hip_y)
-        verdict = waist_verdict(float(g_waist), band_body, u_hip, CategoryRouter.stretch_tolerance_cm(fabric_stretch))
+        verdict = waist_verdict(float(g_waist), band_body, u_hip, CategoryRouter.stretch_tolerance_cm(fabric_stretch),
+                                adjustable=adjustable_waist(product_name))
         verdict["garment_waist_cm"] = round(float(g_waist), 1)
         verdict["body_at_band_cm"] = round(band_body, 1)
         verdict["rise"] = None if rise is None else round(rise, 2)
         self.last_waist_verdict = verdict
-        if verdict["code"] not in ("slides", "falls") or orientation == "side":
+        if verdict["code"] not in ("slides", "falls") or orientation == "side" or getattr(self, "_hd_replayed", False):
             return dressed_bgr, worn_mask
         seg = self._get_user_seg_map(user_bgr)
         protect = None
@@ -781,56 +808,33 @@ class VTONEngine:
                               cm_per_px, desired_size):
         """Tasarlanan bolluğa eşleme: mankenin giydiği beden, tasarımcının amaçladığı oturuşu temsil eder.
         Bölge başına amaçlanan bolluk = kıyafet(manken bedeni) − manken vücudu. Kullanıcı için her bedenin
-        bolluğu bu hedefe ne kadar yakın? Darlık 3 kat cezalı. Manken ölçüsü/ürün ölçüsü yoksa None (genel tablo)."""
-        from .garment_dims import ANCHOR_MEASURES
+        bolluğu bu hedefe ne kadar yakın? Darlık 3 kat cezalı. Manken ölçüsü/ürün ölçüsü yoksa None (genel tablo).
+        Mantık `fit_zones.recommend_from_chart`'ta (web 3B Uyum ekranı aynı fonksiyonu kullanır)."""
+        from .fit_zones import recommend_from_chart, sold_sizes
 
         resolver = getattr(self, "last_dims_resolver", None)
         meta = (resolver.model_meta if resolver is not None else {}) or {}
-        if resolver is None or not resolver.active or not meta.get("worn_size"):
+        if resolver is None or not resolver.active:
+            return None
+        if not meta.get("worn_size") and not resolver.size_table:
             return None
         route = CategoryRouter.resolve_route(garment_type)
         chart = self.router.compute_size_chart_comparison(
             garment_type, fit_type, fabric_stretch, gender, um, cm_per_px,
             base_length_cm=getattr(self, "last_garment_length_cm", 66.0), model_worn_size=model_worn_size,
             selected_size=CategoryRouter.normalize_size_label(desired_size))
-        worn = CategoryRouter.normalize_size_label(meta["worn_size"])
-        if worn not in chart:
+        std = self.router.recommend_size(um, gender, garment_type, fabric_stretch)[0]
+        rec = recommend_from_chart(chart, garment_type, fit_type, fabric_stretch, gender, um, meta,
+                                   resolver.waist_at_worn(route), std, sold=sold_sizes(resolver.size_table),
+                                   has_table=bool(resolver.size_table))
+        if not rec:
             return None
-        rise = self._waistband_rise(route, fabric_stretch) if route.canonical_category == "lower_body" else 0.0
-        rise = 0.0 if rise is None else rise
-
-        def body(src, part):
-            w, h = src.get("waist"), src.get("hips")
-            if part == "waist" and route.canonical_category == "lower_body" and w and h:
-                return w + rise * (h - w)
-            return src.get(part)
-
-        model_b = {"chest": meta.get("chest_cm"), "waist": meta.get("waist_cm"), "hips": meta.get("hip_cm")}
-        user_b = {k: float(um.get(k)) for k in ("chest", "waist", "hips") if um.get(k)}
-        parts = {"chest_3d": "chest", "waist_3d": "waist", "hips_3d": "hips"}
-        keys = [k for k in ANCHOR_MEASURES.get(route.canonical_category, ()) if k in parts]
-        tol = CategoryRouter.stretch_tolerance_cm(fabric_stretch) * 0.5
-        costs = {}
-        for sz, row in chart.items():
-            c, used = 0.0, 0
-            for k in keys:
-                part = parts[k]
-                mb, ub = body(model_b, part), body(user_b, part)
-                if not mb or not ub:
-                    continue
-                target = float(chart[worn][f"{part}_3d_cm"]) - float(mb)
-                d = (float(row[f"{part}_3d_cm"]) - float(ub)) - target
-                c += 3.0 * max(0.0, -d - tol) + 1.0 * max(0.0, d)
-                used += 1
-            if used:
-                costs[sz] = round(c, 2)
-        if not costs:
-            return None
-        order = list(costs)
-        # eşitlikte büyük beden: dar gelen giyilemez, bol gelen giyilebilir
-        best = min(order, key=lambda z: (round(costs[z], 1), -order.index(z)))
-        print(f"[Öneri] Tasarlanan bolluğa göre önerilen beden: {best} | maliyetler: {costs}")
-        return best, costs
+        self.last_model_look = ({"size": rec["look_size"], "worn": CategoryRouter.normalize_size_label(meta["worn_size"]),
+                                 "model_chest": meta.get("chest_cm")} if rec["look_size"] else None)
+        self.last_design_stretch = float(rec["design_stretch"])
+        print(f"[Öneri] {rec['basis']} → önerilen beden: {rec['size']} | maliyetler: {rec['costs']}"
+              + (f" | mankendeki görünüm: {rec['look_size']}" if rec["look_size"] else ""))
+        return rec["size"], rec["costs"]
 
     def _waistband_rise(self, route, fabric_stretch) -> Optional[float]:
         """Kemerin oturduğu yükseklik (0 = doğal bel, 1 = kalça). Mankenin giydiği bedenin kemer çevresi mankene
@@ -839,13 +843,9 @@ class VTONEngine:
         resolver = getattr(self, "last_dims_resolver", None)
         if resolver is None:
             return None
-        g_worn = resolver.waist_at_worn(route)
-        meta = resolver.model_meta or {}
-        mw, mh = meta.get("waist_cm"), meta.get("hip_cm")
-        if not g_worn or not mw or not mh or mh - mw < 8:
-            return None
-        g_eff = g_worn - CategoryRouter.stretch_tolerance_cm(fabric_stretch) * 0.5   # esneyen kemer biraz daha yukarı oturur
-        return float(np.clip((g_eff - mw) / (mh - mw), 0.0, 1.0))
+        from .fit_zones import waistband_rise   # tek kaynak (web 3B Uyum ekranı da bunu kullanır)
+
+        return waistband_rise(resolver.waist_at_worn(route), resolver.model_meta, fabric_stretch)
 
     def _build_dims_resolver(self, product_record, use_ml: bool, scraped: bool, original_on_jpg_path: str,
                              model_worn_size: str):
@@ -934,7 +934,7 @@ class VTONEngine:
         scraped_garment: bool = True,
     ) -> str:
         """product_record: kazınan ürünün kaydı (DeFacto `size_table` içerir) → seçilen bedenin gerçek ölçüleri kullanılır.
-        use_ml_correction: tabloda olmayan ölçüler için öğrenilmiş tahmin (Çapa + Kademe, ML düzeltme).
+        use_ml_correction: tabloda olmayan ölçüler için öğrenilmiş tahmin (Manken Bedeni + Beden Farkı, ML düzeltme).
         scraped_garment: kıyafet kazınan üründen mi (manken ölçüsü + referans fotoğraf geçerli) yoksa elle mi yüklendi."""
         resolver = self._build_dims_resolver(product_record, use_ml_correction, scraped_garment,
                                              original_on_jpg_path, model_worn_size)
@@ -1021,14 +1021,19 @@ class VTONEngine:
         )
 
         # Build unified diffusion inputs, clean de-clothed plate & photorealistic category synthesis
+        from .nodes.segmentation import load_anchors
+
+        user_seg = self._get_user_seg_map(user_bgr)
         d_inputs = self.mask_generator.build_diffusion_inputs(
             user_bgr=user_bgr,
             garment_bgra=scaled_garment,
             pose_landmarks=user_results.pose_landmarks,
             scale_spec=self.last_scale_spec,
-            seg_map=self._get_user_seg_map(user_bgr),
+            seg_map=user_seg,
             is_side_profile=is_side_profile,
             is_back_view=is_back_view,
+            # mankenli ürün fotoğrafının omuz noktaları (SegFormerNode → *_anchors.json); düz zeminde yok
+            garment_anchors=load_anchors(garment_image_path),
         )
         diffusion_mask_u8 = d_inputs["mask_u8"]
         final_image = d_inputs["init_bgr"]
@@ -1044,61 +1049,36 @@ class VTONEngine:
         hd_output_name = output_name.replace(".jpg", "_HD_RENDER.jpg")
         has_dedicated_gpu_url = bool(colab_url and colab_url.strip())
 
-        # Check if a verified Hugging Face IDM-VTON master render exists for this user & garment view
-        from .paths import goruntu
-
-        u_low = (user_image_path + " " + output_name).lower()
-        if "yan" in u_low or is_side_profile:
-            angle_tag = "yan"
-        elif "arka" in u_low or is_back_view:
-            angle_tag = "arka"
-        else:
-            angle_tag = "on"
-        hf_master_path = goruntu(f"hf_master_u1_{angle_tag}.jpg")
-        hf_master_bgr = None
-        if route.canonical_category == "upper_body" and os.path.exists(hf_master_path):
-            cand_master = cv2.imread(hf_master_path)
-            if cand_master is not None and self._is_same_user_as_cached_hd(user_bgr, cand_master):
-                _, g_base_col = self.mask_generator.decontaminate_garment_edges(garment_bgra)
-                if float(np.linalg.norm(g_base_col - np.array([50.0, 48.0, 49.0], dtype=np.float32))) < 48.0:
-                    hf_master_bgr = cand_master
-
         live_hd_success = False
         diffusion_person_path = output_name.replace(".jpg", "_dinit.jpg")
         diffusion_mask_path = output_name.replace(".jpg", "_dmask.png")
         cv2.imwrite(diffusion_mask_path, diffusion_mask_u8)
         cv2.imwrite(diffusion_person_path, final_image, [int(cv2.IMWRITE_JPEG_QUALITY), 97])
 
-        render_status_msg = "Hızlı Mod (Anatomik Fotogerçekçi Vektörel + De-Clothing & Beden Uyarlaması)"
-        if use_ai_render and hf_master_bgr is not None and not has_dedicated_gpu_url:
-            render_status_msg = "✨ Hugging Face (yisol/IDM-VTON) HD AI Render Başarılı"
-        elif use_ai_render and has_dedicated_gpu_url and is_catvton_server(colab_url):
-            # CatVTON: maske içi difüzyonla yeniden çizilir (alt giyim / elbise dahil), beden silüeti bizim maskemiz
-            live_hd_success = render_with_catvton(
-                person_img_path=diffusion_person_path,
-                garment_img_path=garment_image_path,
-                mask_img_path=diffusion_mask_path,
-                output_path=hd_output_name,
-                server_url=colab_url,
-                fill_holes=(route.canonical_category == "lower_body"),
-            )
-            if live_hd_success:
-                cat_bgr = cv2.imread(hd_output_name)
-                # yalnız kıyafet bölgesi (+ kenar payı) alınır: yüz, el ve arka plan VAE yumuşamasından korunur
-                grow = cv2.dilate(diffusion_mask_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
-                cv2.imwrite(hd_output_name, self._composite_diffusion_into_original(final_image, cat_bgr, grow, 15),
-                            [int(cv2.IMWRITE_JPEG_QUALITY), 97])
-                render_status_msg = "✨ CatVTON HD AI Render Başarılı (beden duyarlı maske)"
-            else:
-                render_status_msg = "⚠️ CatVTON sunucusuna ulaşılamadı; Anatomik Hibrit Motor kullanıldı."
-        elif use_ai_render:
+        def _paste_back(region_u8: Optional[np.ndarray] = None, base_bgr: Optional[np.ndarray] = None) -> None:
+            # yalnız kıyafet bölgesi (+ kenar payı) difüzyondan alınır: ~2,5× büyütülen VAE çıktısı yüz, saç
+            # ve arka planı yumuşatmasın / değiştirmesin
+            # Geçiş bandı maskenin tamamen DIŞINDA kalır: maske içinde yerel ön çizim (eski TPS kıyafeti) yarı
+            # saydam sızıp yen/omuz çevresinde koyu "hayalet" kenar bırakmasın.
+            diff_bgr = cv2.imread(hd_output_name)
+            if diff_bgr is None:
+                return
+            # kendi CatVTON maskemiz verildiyse maske dışındaki model çıktısı güvenilmez (kenar bulanıklığı): dar pay
+            region = diffusion_mask_u8 if region_u8 is None else region_u8
+            k = 31 if region_u8 is None else 9
+            grow = cv2.dilate(region, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+            base = final_image if base_bgr is None else base_bgr
+            cv2.imwrite(hd_output_name, self._composite_diffusion_into_original(base, diff_bgr, grow, 13),
+                        [int(cv2.IMWRITE_JPEG_QUALITY), 97])
+
+        def _idm(url: str) -> bool:
             try:
-                live_hd_success = render_with_idm_vton(
+                ok = render_with_idm_vton(
                     person_img_path=user_image_path,
                     garment_img_path=garment_image_path,
                     output_path=hd_output_name,
                     mask_img_path=diffusion_mask_path,
-                    colab_url=colab_url,
+                    colab_url=url,
                     is_side_profile=is_side_profile,
                     is_back_view=is_back_view,
                     landmarks=user_results.pose_landmarks,
@@ -1106,25 +1086,212 @@ class VTONEngine:
                     fit_type=fit_type,
                     init_person_img_path=diffusion_person_path,
                 )
-                if live_hd_success:
-                    if has_dedicated_gpu_url:
-                        render_status_msg = "✨ Google Colab / IDM-VTON HD AI Render Başarılı"
-                    else:
-                        render_status_msg = "✨ Hugging Face (yisol/IDM-VTON) HD AI Render Başarılı"
-                else:
-                    render_status_msg = "⚠️ IDM-VTON ZeroGPU kotası nedeniyle Anatomik Hibrit Motor kullanıldı."
             except Exception as e:
-                render_status_msg = f"HD Render Hatası ({e}); Anatomik Hibrit Motor kullanıldı."
+                print(f"[HD] IDM-VTON hatası: {e}")
+                return False
+            if ok:
+                _paste_back()
+            return ok
+
+        def _catvton() -> bool:
+            # CatVTON maskenin içini tamamen yeniden çizer. Üst giyimde maske kullanıcının gövdesi + üst kolu +
+            # beden silüetidir (hd_mask); kişi görseli orijinal fotoğraf (yerel çizim maske dışında görünmesin).
+            person_path, mask_path, region = diffusion_person_path, diffusion_mask_path, None
+            cloth_path = garment_image_path
+            if is_side_profile:
+                # yan manken fotoğrafından ayıklanan parça (kol/el/başka kıyafet karışık) yerine temiz ön kıyafet
+                front_g = os.path.join(os.path.dirname(garment_image_path), "temp_garment_extracted_on.png")
+                if os.path.exists(front_g):
+                    cloth_path = front_g
+            cloth = cv2.imread(cloth_path, cv2.IMREAD_UNCHANGED)
+            if cloth is None:
+                cloth = garment_bgra
+            is_skirt = route.key == "lower_body_skirt"
+            has_alpha = cloth.ndim == 3 and cloth.shape[2] == 4
+            fill_kind = None   # render sonrası doluluk denetimi için hedef kıyafet türü (hd_mask.FILL_LABELS)
+            garment_med = None
+            skin_below = None   # kısa kalıpta etek ucu (y): altındaki kendi tayt/pantolonu HD sonrası tene döner
+            if user_seg is not None and (route.canonical_category in ("upper_body", "full_body", "lower_body")):
+                from .hd_mask import catvton_dress_mask, catvton_pants_mask, catvton_skirt_mask, catvton_upper_mask
+
+                from .hd_mask import (catvton_jumpsuit_mask, hem_y_from_anchors, hem_y_from_table, leg_flare_of,
+                                      resolve_sleeve)
+                from .nodes.segmentation import load_anchors
+
+                pname = str((product_record or {}).get("product_name") or "")
+                table = (product_record or {}).get("size_table") or {}
+                length_anchors = load_anchors(os.path.join(os.path.dirname(garment_image_path), "temp_garment_length.png"))
+                sleeve = resolve_sleeve(pname, table, desired_size,
+                                        length_anchors or load_anchors(garment_image_path))
+                long_sleeve = sleeve == "long"
+                # boy: ürün ölçü tablosu (elbise/etek) → ürünün mankenli fotoğrafı (kalça–diz oranı) → yerel tahmin
+                d_rows = np.flatnonzero((diffusion_mask_u8 > 127).any(axis=1))
+                low = pname.lower()
+                is_jumpsuit = route.canonical_category == "full_body" and "tulum" in low
+                # tulum tablosundaki 'Önden uzunluk' yakadan değil (107 cm tam boy tulum): tabloyla boy verilmez
+                hem_y = None if is_jumpsuit else hem_y_from_table(
+                    table, desired_size, route.key, user_results.pose_landmarks, user_w, user_h, user_cm_per_pixel,
+                    waist_y=float(d_rows[0]) if d_rows.size else None,
+                    user_height_cm=(user_measurements or {}).get("height"))
+                if hem_y is None:
+                    hem_y = hem_y_from_anchors(length_anchors, user_results.pose_landmarks, user_w, user_h)
+                if hem_y is None and is_jumpsuit:
+                    lmk = user_results.pose_landmarks.landmark
+                    hem_y = 0.5 * (lmk[27].y + lmk[28].y) * user_h      # tulum: bilek hizası
+                is_shorts = ("şort" in low or "sort " in low) and "etek" not in low
+                if is_shorts:
+                    is_skirt = False   # şort iki bacaklıdır: pantolon maskesi (etek maskesi bol etek çiziyordu)
+                if route.canonical_category == "lower_body" and not (is_skirt and has_alpha):
+                    from .hd_mask import LEG_EASE_BY_FIT
+
+                    cmask = catvton_pants_mask(user_seg, diffusion_mask_u8, user_results.pose_landmarks, user_w, user_h,
+                                               hem_y=hem_y, leg_flare=leg_flare_of(pname),
+                                               leg_ease_frac=LEG_EASE_BY_FIT.get(CategoryRouter.fit_key_of(fit_type)))
+                    fill_kind = "lower_body"
+                elif is_skirt:
+                    cmask = catvton_skirt_mask(user_seg, diffusion_mask_u8, cloth[:, :, 3],
+                                               user_results.pose_landmarks, user_w, user_h, hem_y=hem_y,
+                                               side=bool(is_side_profile))
+                    fill_kind = "lower_body_skirt"
+                elif is_jumpsuit:
+                    cmask = catvton_jumpsuit_mask(user_seg, diffusion_mask_u8, user_results.pose_landmarks, user_w,
+                                                  user_h, long_sleeve, sleeve=sleeve, hem_y=hem_y,
+                                                  leg_flare=leg_flare_of(pname))
+                    fill_kind = "jumpsuit"
+                elif route.canonical_category == "full_body" and has_alpha:
+                    cmask = catvton_dress_mask(user_seg, diffusion_mask_u8, cloth[:, :, 3],
+                                               user_results.pose_landmarks, user_w, user_h, long_sleeve, hem_y=hem_y,
+                                               sleeve=sleeve)   # elbise yandan A-kesim açılır: poz kestirimi
+                    fill_kind = "full_body"
+                else:
+                    # boy: ürün tablosu (Önden uzunluk), yoksa ön mankenli fotoğrafın omuz→kalça oranı
+                    upper_hem = hem_y_from_table(
+                        table, desired_size, "upper_body", user_results.pose_landmarks, user_w, user_h,
+                        user_cm_per_pixel, user_height_cm=(user_measurements or {}).get("height"))
+                    if upper_hem is None:
+                        # tabloda boy yok: ön mankenli fotoğraftaki omuz→kalça oranı (tüm görünümlerde aynı)
+                        from .hd_mask import upper_hem_from_anchors
+
+                        on_png = os.path.join(os.path.dirname(garment_image_path), "temp_garment_extracted_on.png")
+                        on_img = cv2.imread(on_png, cv2.IMREAD_UNCHANGED)
+                        upper_hem = upper_hem_from_anchors(
+                            load_anchors(on_png), user_results.pose_landmarks, user_w, user_h,
+                            garment_alpha=(on_img[:, :, 3] if on_img is not None and on_img.ndim == 3
+                                           and on_img.shape[2] == 4 else None))
+                    cmask = catvton_upper_mask(user_seg, diffusion_mask_u8, user_results.pose_landmarks, user_w,
+                                               user_h, long_sleeve, sleeve=sleeve, hem_y=upper_hem)
+                    fill_kind = "upper_body"
+                # kısa etek / şort / elbise: etek ucunun altındaki kendi tayt/pantolonu HD sonrası yerelde tene döner
+                # (bacak CatVTON maskesine girince model ten değil kıyafet çizdi: çorap / çizgili tayt, 3440993)
+                if fill_kind in ("lower_body", "lower_body_skirt", "full_body"):
+                    from .hd_mask import bare_legs_region
+
+                    rows_c = np.flatnonzero(cmask.any(axis=1))
+                    hem_eff = hem_y if hem_y is not None else (float(rows_c[-1]) if rows_c.size else None)
+                    legs = bare_legs_region(user_seg, hem_eff, user_results.pose_landmarks, user_w, user_h)
+                    if legs.any():
+                        skin_below = hem_eff
+                        print(f"[CatVTON] Etek ucu altındaki eski alt giyim HD sonrası tene dönecek ({int(legs.sum())} px)")
+                from .hd_mask import absorb_hand_gaps
+
+                cmask = absorb_hand_gaps(cmask, user_seg, user_bgr)   # parmak arasındaki eski kıyafet lekesi
+                region = np.where(cmask, 255, 0).astype(np.uint8)
+                # CatVTON maskeyi bulanıklaştırıp 0,5'ten eşikler: kenar içe kayınca içerideki dolgu (ten/gri) sızıp
+                # kenarda renkli şerit çiziliyordu. Modele biraz genişletilmiş maske gider; geri yapıştırma dar maskeyle.
+                pad = max(3, int(round(0.006 * max(user_h, user_w))))
+                sent = cv2.dilate(region, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1)))
+                mask_path = output_name.replace(".jpg", "_cmask.png")
+                cv2.imwrite(mask_path, sent)
+                # maske içi: eski kıyafeti silinmiş temiz görüntü (maske kenarındaki eski kıyafet parçasını model
+                # yeni kıyafetin yakası gibi sürdürmesin); dışı: orijinal fotoğraf (silme dolgusu görünmesin)
+                from .hd_mask import catvton_person
+
+                fill_bgr = None
+                if has_alpha:
+                    fab = cloth[:, :, 3] > 200
+                    if fab.sum() > 500:   # ürünün baskın rengi (alt giyim dolgusu + bacak kompozitinde tayt ayrımı)
+                        garment_med = np.median(cloth[:, :, :3][fab], axis=0).astype(np.uint8)
+                        if route.canonical_category == "lower_body":
+                            fill_bgr = garment_med
+                person = catvton_person(user_bgr, declothed_plate, sent, user_seg,
+                                        "jumpsuit" if is_jumpsuit else route.canonical_category, fill_bgr=fill_bgr)
+                person_path = output_name.replace(".jpg", "_dclean.jpg")
+                cv2.imwrite(person_path, person, [int(cv2.IMWRITE_JPEG_QUALITY), 97])
+            render_kw = dict(person_img_path=person_path, garment_img_path=cloth_path, mask_img_path=mask_path,
+                             server_url=colab_url, fill_holes=(route.canonical_category == "lower_body"),
+                             crop=(route.canonical_category == "upper_body"))   # kırpma: baskı/doku netliği
+            ok = render_with_catvton(output_path=hd_output_name, **render_kw)
+            if ok and region is not None and fill_kind:
+                self._retry_if_underfilled(hd_output_name, region, fill_kind, render_kw)
+            from .inference_api import color_match_applies
+
+            if ok and color_match_applies(route.canonical_category, str((product_record or {}).get("product_name") or "")):
+                # difüzyon tonu ürün fotoğrafının rengine çekilir (bordo turuncuya kayıyordu). Kotta (desenli/
+                # yıkamalı kumaş) ortanca renk eşleme dokuyu düzleştirip yeşile çekti: kotta uygulanmaz.
+                from .inference_api import match_garment_color
+
+                labels = {"upper_body": (4,), "full_body": (7, 4, 5),
+                          "lower_body": (5, 7) if is_skirt else (6, 5)}[route.canonical_category]
+                hd = cv2.imread(hd_output_name)
+                g = cv2.imread(cloth_path, cv2.IMREAD_UNCHANGED)
+                if hd is not None and g is not None:
+                    cv2.imwrite(hd_output_name, match_garment_color(hd, g, labels=labels, region=region),
+                                [int(cv2.IMWRITE_JPEG_QUALITY), 97])
+            if ok:
+                # kendi maskemiz varsa (üst giyim / elbise) eski kıyafetin tamamı maskede: dışı orijinal fotoğraf
+                _paste_back(region, user_bgr if region is not None else None)
+            if ok and skin_below is not None and user_seg is not None:
+                from .hd_mask import composite_bare_legs
+
+                hd = cv2.imread(hd_output_name)
+                if hd is not None and hd.shape[:2] == user_seg.shape[:2]:
+                    garment = (region > 0) if region is not None else np.zeros(user_seg.shape[:2], bool)
+                    cv2.imwrite(hd_output_name, composite_bare_legs(hd, user_bgr, user_seg, skin_below, garment,
+                                                                       garment_bgr=garment_med),
+                                [int(cv2.IMWRITE_JPEG_QUALITY), 97])
+            return ok
+
+        render_status_msg = "Hızlı Mod (Anatomik Fotogerçekçi Vektörel + De-Clothing & Beden Uyarlaması)"
+        catvton_url = bool(use_ai_render and has_dedicated_gpu_url and is_catvton_server(colab_url))
+        replay = hd_replay_path(hd_output_name) if use_ai_render else None
+        self._hd_replayed = replay is not None
+        if replay:
+            # kayıtlı HD (bel efekti zaten uygulanmış): yeniden çizilmez, ikinci kez efekt uygulanmaz
+            import shutil
+
+            if os.path.abspath(replay) != os.path.abspath(hd_output_name):
+                shutil.copyfile(replay, hd_output_name)
+            live_hd_success = True
+            render_status_msg = "♻️ Kayıtlı HD render yeniden kullanıldı (VTON_HD_REPLAY_DIR)"
+        elif catvton_url:
+            # Kendi GPU sunucumuz (Kaggle) verildiyse yalnız o kullanılır; Hugging Face'e gidilmez (kota, gizlilik).
+            live_hd_success = _catvton()
+            if live_hd_success:
+                render_status_msg = "✨ CatVTON HD AI Render Başarılı (Kaggle GPU, beden duyarlı maske)"
+            else:
+                render_status_msg = "⚠️ Kaggle GPU sunucusuna ulaşılamadı; Anatomik Hibrit Motor kullanıldı."
+        elif use_ai_render:
+            live_hd_success = _idm(colab_url)
+            if live_hd_success:
+                if has_dedicated_gpu_url:
+                    render_status_msg = "✨ Google Colab / IDM-VTON HD AI Render Başarılı"
+                else:
+                    render_status_msg = "✨ Hugging Face (yisol/IDM-VTON) HD AI Render Başarılı"
+            else:
+                from .inference_api import hf_quota_note
+
+                note = hf_quota_note()
+                if has_dedicated_gpu_url:   # Kaggle/Colab adresi verildi: Hugging Face'e gidilmedi
+                    render_status_msg = "⚠️ GPU sunucusuna (Kaggle) ulaşılamadı; yerel motor kullanıldı."
+                else:
+                    render_status_msg = (f"⚠️ {note}; yerel motor kullanıldı." if note else
+                                         "⚠️ IDM-VTON (Hugging Face) yanıt vermedi; yerel motor kullanıldı.")
 
         dressed_source = final_image.copy()
         worn_mask_for_heatmap = mask_image[:, :, 0] if mask_image.ndim == 3 else mask_image
         hd_candidate = None
         ref_size_for_hd = desired_size
-        if use_ai_render and hf_master_bgr is not None and not live_hd_success:
-            # Önbellekteki HD render manken bedeninde (model_worn_size) üretildi → seçilen bedene retarget edilir
-            hd_candidate = hf_master_bgr.copy()
-            ref_size_for_hd = model_worn_size
-        elif live_hd_success and os.path.exists(hd_output_name):
+        if live_hd_success and os.path.exists(hd_output_name):
             # Canlı difüzyon zaten seçilen bedenin maskesiyle üretildi → yalnızca kıyafet maskesi çıkarılır
             hd_candidate = cv2.imread(hd_output_name)
             ref_size_for_hd = desired_size
@@ -1159,12 +1326,15 @@ class VTONEngine:
             )
         dressed_source, worn_mask_for_heatmap = self._apply_fit_effects(
             dressed_source, worn_mask_for_heatmap, route, user_bgr, user_results.pose_landmarks,
-            user_measurements, fabric_stretch, user_cm_per_pixel, d_inputs.get("orientation", "front"))
+            user_measurements, fabric_stretch, user_cm_per_pixel, d_inputs.get("orientation", "front"),
+            product_name=str((product_record or {}).get("product_name") or ""))
         cv2.imwrite(output_name, dressed_source)
         cv2.imwrite(hd_output_name, dressed_source)
 
         heatmap_stats = {}
         self.last_recommendation = None
+        self.last_model_look = None
+        self.last_design_stretch = 0.0
         if user_measurements:
             try:
                 self.last_recommendation = self.recommend_for_product(
@@ -1191,6 +1361,8 @@ class VTONEngine:
                 orientation=d_inputs.get("orientation", "front"),
                 waist_verdict=getattr(self, "last_waist_verdict", None),
                 recommendation=self.last_recommendation,
+                product_name=str((product_record or {}).get("product_name") or ""),
+                design_stretch=float(getattr(self, "last_design_stretch", 0.0) or 0.0),
             )
             heatmap_stats = getattr(self.node_03, "last_heatmap_stats", {}) or {}
             heatmap_output_name = output_name.replace(".jpg", "_heatmap.jpg")

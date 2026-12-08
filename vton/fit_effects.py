@@ -28,7 +28,20 @@ def band_body_circumference(waist_cm: float, hip_cm: float, band_y: float, waist
     return float(waist_cm + t * (hip_cm - waist_cm))
 
 
-def waist_verdict(garment_waist_cm: float, band_body_cm: float, hip_cm: float, stretch_tol_cm: float) -> Dict[str, object]:
+ADJUSTABLE_WAIST_WORDS = ("eşofman", "jogger", "lastikli", "lastik bel", "bağcık", "bağlamalı bel", "büzgülü bel")
+
+
+def adjustable_waist(product_name: str) -> bool:
+    """Lastikli / bağcıklı bel (eşofman, jogger): bel bolluğu toplanır, kemer gerekmez — 'kalçaya kayar' denmez."""
+    from .hd_mask import tr_lower
+
+    name = tr_lower(product_name or "")
+    return any(k in name for k in ADJUSTABLE_WAIST_WORDS)
+
+
+def waist_verdict(garment_waist_cm: float, band_body_cm: float, hip_cm: float, stretch_tol_cm: float,
+                  adjustable: bool = False) -> Dict[str, object]:
+    """adjustable: lastikli/bağcıklı bel — kalçadan geniş değilse bolluk belde toplanır ('ok')."""
     excess = float(garment_waist_cm - band_body_cm)
     if excess < -stretch_tol_cm:
         return {"code": "tight", "excess_cm": excess,
@@ -37,6 +50,9 @@ def waist_verdict(garment_waist_cm: float, band_body_cm: float, hip_cm: float, s
         return {"code": "falls", "excess_cm": excess,
                 "text": f"Kemersiz belden DÜŞER: kemer kalçadan {garment_waist_cm - hip_cm:.0f} cm geniş "
                         f"(görselde kemerle tutulduğu varsayıldı)"}
+    if excess > GAP_THRESHOLD_CM and adjustable:
+        return {"code": "ok", "excess_cm": excess,
+                "text": f"Lastikli/bağcıklı bel: {excess:.0f} cm bolluk belde toplanır"}
     if excess > GAP_THRESHOLD_CM:
         return {"code": "slides", "excess_cm": excess,
                 "text": f"Bel {excess:.0f} cm bol: kemersiz kalçaya kayar (görselde kemerle tutulduğu varsayıldı)"}

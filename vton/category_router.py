@@ -316,6 +316,35 @@ class CategoryRouter:
             return 3.0
         return 0.0
 
+    KNIT_WORDS = ("tişört", "tisort", "t-shirt", "body", "bodycon", "saran", "triko", "kazak", "sweat", "tayt",
+                  "ribana", "fitilli", "modal", "örme", "penye", "süprem", "jarse", "kaşkorse", "hırka", "atlet",
+                  "crop", "sporcu", "esnek kumaş", "tulum")
+    WOVEN_WORDS = ("gömlek", "jean", "denim", "keten", "poplin", "ceket", "kumaş pantolon", "kot", "saten",
+                   "şifon", "blazer", "trençkot", "mont")
+
+    @classmethod
+    def stretch_capacity_frac(cls, fabric_stretch: Optional[str], product_name: str = "") -> float:
+        """Kumaşın rahatça esneyebileceği oran (vücut çevresine oran). Örme kumaş (süprem/modal/ribana)
+        elastansız da enine esner (+%5); dokuma (gömlek/jean/keten) yalnız elastan kadar. Isı haritası
+        darlığı bu payla değerlendirir (sabit cm, 92 cm göğüste de 60 cm belde de aynı sayılıyordu)."""
+        base = {10.0: 0.12, 6.0: 0.06, 3.0: 0.03, 0.0: 0.0}[cls.stretch_tolerance_cm(fabric_stretch)]
+        n = str(product_name or "").replace("İ", "i").replace("I", "ı").lower()
+        knit = any(k in n for k in cls.KNIT_WORDS) and not any(k in n for k in cls.WOVEN_WORDS)
+        if base == 0.0 and not knit:
+            return 0.0
+        return float(min(0.2, base + (0.05 if knit else 0.0)))
+
+    @staticmethod
+    def design_stretch_frac(chart_worn: Dict[str, float], model_body: Dict[str, float], parts) -> float:
+        """Mankenin giydiği bedende kıyafet vücudundan darsa (negatif bolluk) kumaş en az o kadar esner:
+        max(0, (vücut − kıyafet) / vücut) bölgeler üzerinde en büyüğü, en çok %25. Kanıt yoksa 0."""
+        best = 0.0
+        for p in parts:
+            g, b = chart_worn.get(f"{p}_3d_cm"), model_body.get(p)
+            if g and b:
+                best = max(best, (float(b) - float(g)) / float(b))
+        return float(min(0.25, max(0.0, best)))
+
     @staticmethod
     def visible_width_ratio(garment_2d_cm: float, body_2d_cm: float, cap: float = 1.95) -> float:
         """
@@ -363,6 +392,71 @@ class CategoryRouter:
             costs[sz] = round(c, 2)
         best = min(costs, key=costs.get)
         return best, costs
+
+    @classmethod
+    def recommend_by_design_ease(cls, chart: Dict[str, Dict[str, float]], worn: str, model_body: Dict[str, float],
+                                 user_body: Dict[str, float], parts, gender: str, stretch_tol_cm: float,
+                                 standard_size: Optional[str] = None,
+                                 ref_body: Optional[Dict[str, float]] = None,
+                                 design_targets: Optional[Dict[str, float]] = None) -> Optional[Dict[str, object]]:
+        """Ürüne özgü öneri: tasarlanan bolluk = kıyafet(manken bedeni) − o bedenin referans vücudu.
+        Manken kendi bedeninden büyük giymişse (ör. XS gövdeli manken M) fazla bolluk görünüm tercihidir,
+        tasarım değil → referans vücut max(manken, beden tablosu). Hedefe ±max(tolerans, %15) içindeki bedenler
+        eşittir; eşitlikte kullanıcının standart bedeni (yoksa ona en yakın) seçilir. Darlık 3 kat cezalı.
+        Ayrıca mankenin bolluğunu birebir kopyalayan 'look_size' (mankendeki görünüm) döndürülür.
+        design_targets: manken bedeni bilinmeyen üründe kalıbın amaçladığı bolluk (bölge → cm, get_fit_ease_spec);
+        verilirse hedef bu olur, ürünün kendi tablosu yine puanlanır ('look_size' None)."""
+        table = cls.STANDARD_SIZE_TABLES["male" if "erkek" in str(gender).lower() else "female"]
+        worn = cls.normalize_size_label(worn) if worn else None
+        if design_targets is None and worn not in chart:
+            return None
+        tol = float(stretch_tol_cm) * 0.5
+        order = [s for s in table if s in chart]
+
+        def costs_for(target_of, band_of):
+            out = {}
+            for sz in order:
+                c, used = 0.0, 0
+                for p in parts:
+                    ub, key = user_body.get(p), f"{p}_3d_cm"
+                    t = target_of(p)
+                    if not ub or t is None or key not in chart[sz]:
+                        continue
+                    d = (float(chart[sz][key]) - float(ub)) - t
+                    band = band_of(t)
+                    c += 3.0 * max(0.0, -d - band) + 1.0 * max(0.0, d - band)
+                    used += 1
+                if used:
+                    out[sz] = round(c, 2)
+            return out
+
+        def design_target(p):
+            if design_targets is not None:
+                return design_targets.get(p)
+            mb, rb = model_body.get(p), (ref_body if ref_body is not None else table.get(worn, {})).get(p)
+            if f"{p}_3d_cm" not in chart[worn] or (not mb and not rb):
+                return None
+            return float(chart[worn][f"{p}_3d_cm"]) - max(float(mb or 0.0), float(rb or 0.0))
+
+        def look_target(p):
+            mb = model_body.get(p)
+            return None if not mb or f"{p}_3d_cm" not in chart[worn] else float(chart[worn][f"{p}_3d_cm"]) - float(mb)
+
+        costs = costs_for(design_target, lambda t: max(tol, 0.15 * max(t, 0.0)))
+        if not costs:
+            return None
+        lo = min(costs.values())
+        tied = [s for s in costs if costs[s] <= lo + 0.05]
+        std = cls.normalize_size_label(standard_size) if standard_size else None
+        if std in tied:
+            best = std
+        elif std in order:
+            best = min(tied, key=lambda s: (abs(order.index(s) - order.index(std)), -order.index(s)))
+        else:
+            best = tied[-1]  # dar gelen giyilemez, bol gelen giyilebilir
+        look_costs = costs_for(look_target, lambda t: tol) if design_targets is None else {}
+        look = min(look_costs, key=lambda s: (look_costs[s], -order.index(s))) if look_costs else None
+        return {"size": best, "costs": costs, "look_size": look, "look_costs": look_costs}
 
     def lower_leg_metrics(self, ref_hips_cm: float, user_hips_cm: float, fit_type: str, size_step: float) -> Dict[str, float]:
         """Uyluk / diz / paça için vücut ve kıyafet 3B çevreleri (cm)."""

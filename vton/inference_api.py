@@ -15,7 +15,8 @@ from __future__ import annotations
 import gc
 import os
 import shutil
-from typing import Dict, Optional
+import time
+from typing import Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -150,15 +151,162 @@ def load_idm_vton_pipeline_vram_safe(
 # ---------------------------------------------------------------------------
 # Studio Garment Preparation & Vectorized HD Print Restoration
 # ---------------------------------------------------------------------------
+def _garment_pixels(img: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """(BGR, kumaş maskesi): RGBA ise alfa, değilse beyaz stüdyo zemininden ayrışan pikseller."""
+    if img.ndim == 3 and img.shape[2] == 4:
+        return img[:, :, :3], img[:, :, 3] > 200
+    bgr = img if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    return bgr, np.max(255 - bgr, axis=2) > 22
+
+
+def garment_print_mask(bgr: np.ndarray, fabric: np.ndarray) -> np.ndarray:
+    """Kumaşın ana renginden belirgin ayrışan pikseller (baskı/logo/yazı). Kıvrım gölgesi L'de yarım ağırlıklıdır."""
+    inner = cv2.erode(fabric.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    if not np.any(inner):
+        return np.zeros(fabric.shape, bool)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    med = np.median(lab[inner], axis=0)
+    d = lab - med
+    d[:, :, 0] *= 0.5
+    return (np.linalg.norm(d, axis=2) > 22.0) & inner
+
+
+def _garment_base_pixels(bgr: np.ndarray, fabric: np.ndarray) -> Optional[np.ndarray]:
+    """Kumaşın baskı hariç pikselleri (N×3, OpenCV 8-bit Lab)."""
+    base = fabric & ~cv2.dilate(garment_print_mask(bgr, fabric).astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+    if np.count_nonzero(base) < 300:
+        base = fabric
+    if np.count_nonzero(base) < 300:
+        return None
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB).astype(np.float32)[base]
+
+
+def garment_base_lab(bgr: np.ndarray, fabric: np.ndarray) -> Optional[np.ndarray]:
+    """Kumaşın baskı hariç ortanca rengi (OpenCV 8-bit Lab)."""
+    px = _garment_base_pixels(bgr, fabric)
+    return None if px is None else np.median(px, axis=0)
+
+
+def _robust_sd(v: np.ndarray) -> float:
+    p10, p90 = np.percentile(v, [10, 90])
+    return max(float(p90 - p10) / 2.56, 1.0)
+
+
+def garment_has_print(bgr: np.ndarray, fabric: np.ndarray) -> bool:
+    n = np.count_nonzero(fabric)
+    return bool(n > 0 and np.count_nonzero(garment_print_mask(bgr, fabric)) > 0.015 * n)
+
+
+def garment_color_name(lab8: Optional[np.ndarray]) -> str:
+    """Difüzyon metni için kaba İngilizce renk adı (8-bit Lab ortancasından)."""
+    if lab8 is None:
+        return ""
+    L = float(lab8[0]) * 100.0 / 255.0
+    a, b = float(lab8[1]) - 128.0, float(lab8[2]) - 128.0
+    chroma = float(np.hypot(a, b))
+    if chroma < 9.0:
+        for lim, name in ((14, "black"), (42, "charcoal dark grey"), (62, "grey"), (84, "light grey")):
+            if L < lim:
+                return name
+        return "white"
+    hue = float(np.degrees(np.arctan2(b, a))) % 360.0
+    if hue < 20 or hue >= 345:
+        return "pink" if L > 62 else "burgundy red"
+    if hue < 50:
+        return "pink" if L > 72 else ("burgundy" if L < 32 else "red")
+    if hue < 75:
+        if L < 45:
+            return "brown"
+        return "beige" if chroma < 28 else "orange"
+    if hue < 105:
+        if L < 55:
+            return "olive khaki"
+        return "cream beige" if chroma < 30 else "yellow"
+    if hue < 170:
+        return "dark green" if L < 40 else "green"
+    if hue < 230:
+        return "teal"
+    if hue < 300:
+        return "navy blue" if L < 35 else ("light blue" if L > 70 else "blue")
+    return "lilac" if L > 65 else "purple"
+
+
+def strip_garment_print(bgr: np.ndarray, fabric: np.ndarray) -> np.ndarray:
+    """Baskıyı kumaşla doldurur (yan görünüş: ön baskı profilde görünmez, difüzyon onu yana yamuk basmasın)."""
+    pm = garment_print_mask(bgr, fabric)
+    if not np.any(pm):
+        return bgr
+    # baskının ince çizgileri arası da kapanır (koyu-üstü-koyu çizgi kalıntısı leke bırakmasın)
+    k = max(15, int(0.04 * max(bgr.shape[:2]))) | 1
+    pm = cv2.morphologyEx(pm.astype(np.uint8) * 255, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    pm = cv2.dilate(pm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    pm[~fabric] = 0
+    return cv2.inpaint(bgr, pm, 15, cv2.INPAINT_TELEA)
+
+
+DENIM_WORDS = ("jean", "denim", "kot ", "kot şort", "kot etek", "kot pantolon", "jeggıng", "jegging")
+
+
+def color_match_applies(canonical_category: str, product_name: str = "") -> bool:
+    """HD sonucun ürün rengine çekilmesi: üst giyim/elbisede her zaman; alt giyimde kot dışında (yıkamalı kotta
+    ortanca renk eşleme dokuyu düzleştirip yeşile çekiyordu; düz renkli etek/kumaş pantolonda bordo kahveye
+    kayıyordu)."""
+    if canonical_category in ("upper_body", "full_body"):
+        return True
+    if canonical_category != "lower_body":
+        return False
+    n = " " + str(product_name or "").replace("İ", "i").replace("I", "ı").lower() + " "
+    return not any(k in n for k in DENIM_WORDS)
+
+
+def match_garment_color(hd_bgr: np.ndarray, garment_img: np.ndarray, seg: Optional[np.ndarray] = None,
+                        labels=(4,), region: Optional[np.ndarray] = None) -> np.ndarray:
+    """
+    Difüzyonun kıyafet tonunu ürün fotoğrafının rengine çeker (IDM-VTON koyu kumaşı kimi zaman açar, kimi zaman
+    siyaha çeker). L ortanca + yayılım eşlenir (kıvrım kontrastı ürünle aynı kalır), a/b farkla düzeltilir;
+    yalnız HD'deki üst giyim (SegFormer 4) pikselleri.
+    """
+    g_bgr, fabric = _garment_pixels(garment_img)
+    prod_px = _garment_base_pixels(g_bgr, fabric)
+    if prod_px is None:
+        return hd_bgr
+    prod = np.median(prod_px, axis=0)
+    if seg is None:
+        seg = get_global_models().get_semantic_map(hd_bgr)
+    gm = np.isin(seg, labels)
+    if region is not None:   # yalnız yeniden çizilen alan (etekte maske dışındaki siyah tayt da 6 etiketliydi → pembe)
+        gm &= (region > 0) if region.shape[:2] == gm.shape else cv2.resize(
+            (region > 0).astype(np.uint8), (gm.shape[1], gm.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+    gm = cv2.erode(gm.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    if np.count_nonzero(gm) < 2000:
+        return hd_bgr
+    lab = cv2.cvtColor(hd_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    hd_px = lab[gm]
+    hd_med = np.median(hd_px, axis=0)
+    # düz serili ürün fotoğrafında kıvrım az: vücuttaki kıvrımlar en çok %15 yumuşatılır
+    # üst sınır 1,1: ürün fotoğrafının kıvrım/gölge kontrastı HD'ye taşınırken hafif lekeleri de büyütüyordu
+    sd_ratio = float(np.clip(_robust_sd(prod_px[:, 0]) / _robust_sd(hd_px[:, 0]), 0.85, 1.1))
+    d_ab = np.clip(prod[1:] - hd_med[1:], -20.0, 20.0)
+    if abs(prod[0] - hd_med[0]) < 2.0 and abs(sd_ratio - 1.0) < 0.05 and float(np.abs(d_ab).max()) < 2.0:
+        return hd_bgr
+    alpha = cv2.GaussianBlur(gm.astype(np.float32), (0, 0), 2.0)[..., None]
+    target = lab.copy()
+    target[:, :, 0] = (lab[:, :, 0] - hd_med[0]) * sd_ratio + prod[0]
+    target[:, :, 1:] += d_ab
+    out = lab * (1.0 - alpha) + target * alpha
+    return cv2.cvtColor(np.clip(out, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
+
+
 def prepare_studio_garment_image(garment_img_path: str, is_side_profile: bool = False) -> str:
     """
     Place RGBA/BGR extracted garment onto a 768x1024 (3:4) pure white studio canvas
-    expected by IDM-VTON while preserving aspect ratio.
+    expected by IDM-VTON while preserving aspect ratio. Yan görünüşte ön kıyafet baskısız gönderilir.
     """
     source_path = garment_img_path
     if is_side_profile and garment_img_path:
         g_dir = os.path.dirname(garment_img_path)
-        for cand in ["temp_garment_extracted_on.png", "ayiklanmis_on.png", "on.jpg"]:
+        # yalnız bu çalıştırmada ayıklanan ön kıyafet (eski ürünün kalıntısı / askılı ham fotoğraf değil)
+        for cand in ["temp_garment_extracted_on.png"]:
             cand_path = os.path.join(g_dir, cand)
             if os.path.exists(cand_path):
                 source_path = cand_path
@@ -171,11 +319,15 @@ def prepare_studio_garment_image(garment_img_path: str, is_side_profile: bool = 
     if img.ndim == 3 and img.shape[2] == 4:
         alpha = img[:, :, 3]
         bgr = img[:, :, :3]
+        if is_side_profile:
+            bgr = strip_garment_print(bgr, alpha > 200)
         a_f = (alpha.astype(np.float32) / 255.0)[:, :, None]
         white_bg = np.full_like(bgr, 255)
         comp = (a_f * bgr + (1.0 - a_f) * white_bg).astype(np.uint8)
     else:
         comp = img[:, :, :3] if img.ndim == 3 else cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        if is_side_profile:
+            comp = strip_garment_print(comp, _garment_pixels(comp)[1])
 
     target_w, target_h = 768, 1024
     canvas = np.full((target_h, target_w, 3), 255, dtype=np.uint8)
@@ -193,10 +345,16 @@ def prepare_studio_garment_image(garment_img_path: str, is_side_profile: bool = 
     return studio_path
 
 
-def restore_garment_print(hd_bgr: np.ndarray, garment_bgra: np.ndarray, landmarks, h: int, w: int) -> np.ndarray:
+def restore_garment_print(
+    hd_bgr: np.ndarray, garment_bgra: np.ndarray, landmarks, h: int, w: int, garment_mask: Optional[np.ndarray] = None
+) -> np.ndarray:
     """
     100% vectorized restoration of high-frequency chest graphic prints blurred by
     VAE decoding during diffusion inference.
+
+    `garment_mask` (HD'deki üst giyim maskesi) verilirse silme yalnız kumaşta yapılır ve arama alanı tişörtün
+    gerçek genişliğine açılır: dönük (3/4) duruşta difüzyonun yana kaydırdığı bozuk baskı da silinir, yeni baskı
+    onun yerine konur (iki baskı üst üste binmez).
     """
     if garment_bgra is None or landmarks is None:
         return hd_bgr
@@ -267,23 +425,55 @@ def restore_garment_print(hd_bgr: np.ndarray, garment_bgra: np.ndarray, landmark
     chest_x1 = max(0, int(mid_x - sh_w * 0.50))
     chest_x2 = min(w, int(mid_x + sh_w * 0.50))
 
+    use_mask = garment_mask is not None and garment_mask.shape[:2] == (h, w) and np.count_nonzero(garment_mask) > 2000
+    fabric_full = None
+    widened = False
+    if use_mask:
+        # kesin kumaş (kol/arka plan kenarı hariç); difüzyon baskıyı yana kaydırdıysa (3/4 duruş) arama alanı
+        # tişörtün genişliğine açılır, yoksa omuz ortasındaki dar göğüs kutusu kalır (yen gölgesi silinmesin)
+        fabric_full = cv2.erode((garment_mask > 0).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+        band = fabric_full[chest_y1:chest_y2]
+        band_cols = np.where(band.any(axis=0))[0]
+        if band_cols.size:
+            wx1 = max(0, int(max(band_cols.min(), mid_x - sh_w)))
+            wx2 = min(w, int(min(band_cols.max() + 1, mid_x + sh_w)))
+            wide_f = hd_bgr[chest_y1:chest_y2, wx1:wx2].astype(np.float32)
+            wide_fab = band[:, wx1:wx2]
+            if np.count_nonzero(wide_fab) > 500:
+                wd = np.linalg.norm(wide_f - np.median(wide_f[wide_fab], axis=0), axis=2)
+                xs_p = np.where((wd > 28) & wide_fab)[1]
+                if xs_p.size > 100 and abs(wx1 + float(np.median(xs_p)) - mid_x) > 0.2 * sh_w:
+                    chest_x1, chest_x2, widened = wx1, wx2, True
+
     out = hd_bgr.copy()
     chest_roi = out[chest_y1:chest_y2, chest_x1:chest_x2].copy()
     if chest_roi.size == 0:
         return hd_bgr
 
     chest_f = chest_roi.astype(np.float32)
-    chest_med = np.median(chest_f.reshape(-1, 3), axis=0)
+    on_fabric = np.ones(chest_roi.shape[:2], bool)
+    if widened:  # normal ön duruşta eski (dar kutu, maskesiz) davranış birebir korunur
+        on_fabric = fabric_full[chest_y1:chest_y2, chest_x1:chest_x2].copy()
+        if np.count_nonzero(on_fabric) < 500:
+            on_fabric[:] = True
+    chest_med = np.median(chest_f[on_fabric], axis=0)
     chest_diff = np.linalg.norm(chest_f - chest_med, axis=2)
-    erase_mask = np.where(chest_diff > 16, 255, 0).astype(np.uint8)
+    erase_mask = np.where((chest_diff > 16) & on_fabric, 255, 0).astype(np.uint8)
     erase_mask = cv2.dilate(erase_mask, np.ones((15, 15), np.uint8))
+    erase_mask[~on_fabric] = 0
 
-    ys_e, xs_e = np.where(chest_diff > 28)
+    ys_e, xs_e = np.where((chest_diff > 28) & on_fabric)
     diff_cy = (chest_y1 + float(np.median(ys_e))) if len(ys_e) > 100 else None
     diff_cx = (chest_x1 + float(np.median(xs_e))) if len(ys_e) > 100 else None
 
-    inpainted_chest = cv2.inpaint(chest_roi, erase_mask, 9, cv2.INPAINT_TELEA)
-    smooth_chest = cv2.GaussianBlur(inpainted_chest.astype(np.float32), (35, 35), 0)
+    # doldurma komşu pikselden beslenir: kumaş dışı (ten/saç) kumaş rengine sabitlenir, içeri ten lekesi taşınmaz
+    inpaint_src = chest_roi.copy()
+    inpaint_src[~on_fabric] = np.clip(chest_med, 0, 255).astype(np.uint8)
+    inpainted_chest = cv2.inpaint(inpaint_src, erase_mask, 9, cv2.INPAINT_TELEA)
+    # yumuşatma yalnız kumaş pikselleriyle (normalize bulanıklık): ten/arka plan kumaşa karışmasın
+    fab_f = on_fabric.astype(np.float32)
+    smooth_chest = cv2.GaussianBlur(inpainted_chest.astype(np.float32) * fab_f[..., None], (35, 35), 0) / np.maximum(
+        cv2.GaussianBlur(fab_f, (35, 35), 0), 1e-3)[..., None]
     rng = np.random.default_rng(42)
     grain = rng.normal(0.0, 1.4, (chest_roi.shape[0], chest_roi.shape[1])).astype(np.float32)
     grain = cv2.GaussianBlur(grain, (3, 3), 0)[:, :, None]
@@ -299,7 +489,7 @@ def restore_garment_print(hd_bgr: np.ndarray, garment_bgra: np.ndarray, landmark
         feather[:, :f_pad] *= ramp[None, :]
         feather[:, -f_pad:] *= ramp[None, ::-1]
 
-    erase_w = cv2.GaussianBlur((erase_mask > 0).astype(np.float32), (29, 29), 0) * feather
+    erase_w = cv2.GaussianBlur((erase_mask > 0).astype(np.float32), (29, 29), 0) * feather * on_fabric
     cleaned_chest = (erase_w[:, :, None] * clean_chest_fabric + (1.0 - erase_w[:, :, None]) * chest_f).astype(np.uint8)
     out[chest_y1:chest_y2, chest_x1:chest_x2] = cleaned_chest
 
@@ -316,11 +506,12 @@ def restore_garment_print(hd_bgr: np.ndarray, garment_bgra: np.ndarray, landmark
         if (diff_cy is not None and abs(diff_cy - anat_cy) < sh_w * 0.35)
         else anat_cy
     )
-    dst_cx = (
-        (0.5 * diff_cx + 0.5 * mid_x)
-        if (diff_cx is not None and abs(diff_cx - mid_x) < sh_w * 0.2)
-        else mid_x
-    )
+    if diff_cx is not None and widened and abs(diff_cx - mid_x) < sh_w * 0.6:
+        dst_cx = 0.8 * diff_cx + 0.2 * mid_x  # dönük gövdede baskı difüzyonun koyduğu yerde
+    elif diff_cx is not None and abs(diff_cx - mid_x) < sh_w * 0.2:
+        dst_cx = 0.5 * diff_cx + 0.5 * mid_x
+    else:
+        dst_cx = mid_x
     dst_cy = target_print_cy + ((roi_bgr.shape[0] / 2.0) - src_print_cy) * scale_y
 
     ph, pw = roi_bgr.shape[:2]
@@ -482,9 +673,8 @@ def postprocess_hd_render(
     garment_type: str = "Üst Giyim",
 ) -> None:
     """
-    100% vectorized HD render post-processing: upscales 768x1024 diffusion output to
-    native resolution, restores front/side graphic prints, and applies category-aware
-    hem calibration without a single Python row loop.
+    HD render son işleme: difüzyon çıktısını özgün çözünürlüğe getirir, üst giyimde kumaş tonunu ürün
+    rengine eşler ve ön görünüşte baskıyı geri yükler (yan görünüşe baskısız kıyafet gönderilir).
     """
     user_bgr = cv2.imread(person_img_path)
     hd_bgr = cv2.imread(hd_output_path)
@@ -505,121 +695,13 @@ def postprocess_hd_render(
         cv2.imwrite(hd_output_path, hd_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
         return
 
-    if not is_side_profile and not is_back_view and garment_img_path and os.path.exists(garment_img_path):
-        garment_bgra = cv2.imread(garment_img_path, cv2.IMREAD_UNCHANGED)
-        hd_bgr = restore_garment_print(hd_bgr, garment_bgra, landmarks, uh, uw)
-
-    elif is_side_profile:
-        hd_f = hd_bgr.astype(np.float32)
-        u_f = user_bgr.astype(np.float32)
-
-        # 1. Vectorized cleanup of side-view diffusion artifacts before cylindrical print projection
-        ry1, ry2 = int(uh * 0.255), int(uh * 0.525)
-        rx1, rx2 = int(uw * 0.390), int(uw * 0.525)
-        roi = hd_f[ry1:ry2, rx1:rx2].copy()
-        if roi.size > 0:
-            rlum = np.mean(roi, axis=2)
-            rh, rw = roi.shape[:2]
-            dark_mask = rlum < 135.0
-            has_dark = np.any(dark_mask, axis=1)
-            raw_left = np.where(has_dark, np.argmax(dark_mask, axis=1).astype(np.float32), float(rw))
-            smooth_left = cv2.GaussianBlur(raw_left.reshape(-1, 1), (1, 45), 9.0).ravel()
-
-            y_top, y_bot = int(rh * 0.12), int(rh * 0.88)
-            x_right = int(uw * 0.520) - rx1
-            top_prof = np.median(roi[:y_top, :, :], axis=0).copy()
-            bot_prof = np.median(roi[y_bot:, :, :], axis=0).copy()
-            top_left_x = int(np.median(smooth_left[:y_top])) + 20
-            bot_left_x = int(np.median(smooth_left[y_bot:])) + 20
-            if 0 < top_left_x < rw:
-                top_prof[:top_left_x, :] = top_prof[top_left_x, :][None, :]
-            if 0 < bot_left_x < rw:
-                bot_prof[:bot_left_x, :] = bot_prof[bot_left_x, :][None, :]
-            top_prof = cv2.GaussianBlur(top_prof[None, :, :], (31, 1), 8.0)[0]
-            bot_prof = cv2.GaussianBlur(bot_prof[None, :, :], (31, 1), 8.0)[0]
-
-            ys_grid = np.arange(rh, dtype=np.float32)[:, None]
-            xs_grid = np.arange(rw, dtype=np.float32)[None, :]
-            t_y = np.clip((ys_grid - y_top) / float(max(1, y_bot - y_top)), 0.0, 1.0)[:, :, None]
-            smooth_bg = (1.0 - t_y) * top_prof[None, :, :] + t_y * bot_prof[None, :, :]
-            rng = np.random.default_rng(42)
-            grain = cv2.GaussianBlur(rng.normal(0.0, 1.2, (rh, rw)).astype(np.float32), (3, 3), 0)[:, :, None]
-            clean_f = np.clip(smooth_bg + grain, 0, 255)
-
-            wy_top = np.clip(ys_grid / float(max(1, y_top + 12)), 0.0, 1.0)
-            wy_bot = np.clip((rh - 1 - ys_grid) / float(max(1, rh - y_bot + 12)), 0.0, 1.0)
-            wy = 0.5 - 0.5 * np.cos(np.pi * np.minimum(wy_top, wy_bot))
-            wx_right = 0.5 - 0.5 * np.cos(np.pi * np.clip((float(x_right) - xs_grid) / 10.0, 0.0, 1.0))
-            wx_left = np.clip((xs_grid - (smooth_left[:, None] + 1.2)) / 2.2, 0.0, 1.0)
-            aw = (wy * wx_right * wx_left)[:, :, None]
-            hd_f[ry1:ry2, rx1:rx2] = aw * clean_f + (1.0 - aw) * roi
-
-        front_g_bgra = None
-        if garment_img_path:
-            g_dir = os.path.dirname(garment_img_path)
-            for cand in ["ayiklanmis_on.png", "temp_garment_extracted_on.png", os.path.basename(garment_img_path)]:
-                c_path = os.path.join(g_dir, cand)
-                if os.path.exists(c_path):
-                    front_g_bgra = cv2.imread(c_path, cv2.IMREAD_UNCHANGED)
-                    if front_g_bgra is not None:
-                        break
-        # hd_f = restore_side_garment_print(hd_f, front_g_bgra, uh, uw)
-        hd_bgr = np.clip(hd_f, 0, 255).astype(np.uint8)
-
-    elif is_back_view:
-        hd_f = hd_bgr.astype(np.float32)
-        u_f = user_bgr.astype(np.float32)
-
-        center_gap_lum = float(np.max(np.mean(hd_f[int(uh * 0.535) : int(uh * 0.560), int(uw * 0.47) : int(uw * 0.53)], axis=2)))
-        shirt_mid_lum = float(np.mean(hd_f[int(uh * 0.545), int(uw * 0.42) : int(uw * 0.58)]))
-        if center_gap_lum < 120.0 and 55.0 < shirt_mid_lum < 115.0:
-            y_anchor = int(uh * 0.44)
-            y_old = int(uh * 0.5665)
-            y_new = int(uh * 0.515)
-            y_arm_blend = int(uh * 0.495)
-
-            leg_mask_u = np.mean(u_f, axis=2) < 65.0
-            u_matched = np.where(
-                leg_mask_u[..., None],
-                np.clip(u_f + np.array([2.0, 3.7, 3.1], dtype=np.float32), 0, 255),
-                u_f,
-            )
-
-            # Vectorized 2D remap for back hem calibration (Zero Python for-loops)
-            grid_x, grid_y = np.meshgrid(np.arange(uw, dtype=np.float32), np.arange(uh, dtype=np.float32))
-            t_remap = (grid_y - y_anchor) / float(max(1, y_new - y_anchor))
-            y_src_map = np.where(
-                (grid_y >= y_anchor) & (grid_y <= y_new),
-                y_anchor + t_remap * (y_old - y_anchor),
-                grid_y,
-            ).astype(np.float32)
-            src_remapped = cv2.remap(hd_f, grid_x, y_src_map, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-
-            au = np.clip((grid_y - y_arm_blend) / float(max(1, y_new - y_arm_blend)), 0.0, 1.0)
-            au = (0.5 - 0.5 * np.cos(np.pi * au))[..., None]
-            base_band = (1.0 - au) * hd_f + au * u_matched
-
-            lum_hd = np.mean(hd_f, axis=2)
-            rb_hd = hd_f[:, :, 2] - hd_f[:, :, 0]
-            is_shirt = (
-                (lum_hd < 128.0)
-                & (rb_hd < 16.0)
-                & (grid_x > float(uw * 0.355))
-                & (grid_x < float(uw * 0.660))
-            ).astype(np.float32)
-            w_shirt = cv2.GaussianBlur(is_shirt, (15, 1), 0)[..., None]
-            band_upper = w_shirt * src_remapped + (1.0 - w_shirt) * base_band
-
-            sh_f = np.clip(0.80 + 0.20 * ((grid_y - y_new) / 14.0), 0.80, 1.0)[..., None]
-            is_leg_3d = (np.mean(u_matched, axis=2) < 65.0) & (grid_y > y_new) & (grid_y < y_new + 14)
-            band_lower = np.where(is_leg_3d[..., None], u_matched * sh_f, u_matched)
-
-            out_arka = np.where(
-                grid_y[..., None] < y_anchor,
-                hd_f,
-                np.where(grid_y[..., None] <= y_new, band_upper, band_lower),
-            )
-            hd_bgr = np.clip(out_arka, 0, 255).astype(np.uint8)
+    garment_img = cv2.imread(garment_img_path, cv2.IMREAD_UNCHANGED) if garment_img_path and os.path.exists(garment_img_path) else None
+    if garment_img is not None:
+        # önce ton ürüne çekilir, baskı onarımı düzeltilmiş kumaşın üzerine yapılır
+        seg = get_global_models().get_semantic_map(hd_bgr)
+        hd_bgr = match_garment_color(hd_bgr, garment_img, seg)
+        if not is_side_profile and not is_back_view:
+            hd_bgr = restore_garment_print(hd_bgr, garment_img, landmarks, uh, uw, garment_mask=(seg == 4))
 
     cv2.imwrite(hd_output_path, hd_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
 
@@ -629,8 +711,10 @@ def build_category_diffusion_prompt(
     fit_type: str = "Oversize / Rahat Kalıp",
     is_side_profile: bool = False,
     is_back_view: bool = False,
+    color_name: str = "",
+    has_print: Optional[bool] = None,
 ) -> str:
-    """Build category-specific natural language description for IDM-VTON."""
+    """Build category-specific natural language description for IDM-VTON (renk/baskı kıyafet görselinden)."""
     route = CategoryRouter.resolve_route(garment_type)
     fit_low = str(fit_type).lower()
     if "oversize" in fit_low or "rahat" in fit_low:
@@ -654,14 +738,42 @@ def build_category_diffusion_prompt(
     if route.canonical_category == "full_body":
         return f"A {fit_en} full-body dress with natural waist and skirt drape{view_suffix}"
 
+    col = f"{color_name} " if color_name else ""
     if is_side_profile:
-        return f"An {fit_en} dark grey t-shirt with front chest graphic print, side profile view"
+        return f"A plain solid {col}{fit_en} t-shirt, side profile view"
     if is_back_view:
-        return f"Plain solid anthracite dark grey {fit_en} t-shirt back view"
-    return f"An {fit_en} t-shirt with front graphic print"
+        if has_print:
+            return f"A {col}{fit_en} t-shirt with back graphic print, back view"
+        return f"A plain solid {col}{fit_en} t-shirt, back view"
+    if has_print is False:
+        return f"A plain solid {col}{fit_en} t-shirt"
+    return f"A {col}{fit_en} t-shirt with front graphic print"
 
 
 _HF_SPACE_COOLDOWN_UNTIL: float = 0.0
+_HF_QUOTA_RESET_AT: float = 0.0  # ZeroGPU günlük kotası bitince Space'in bildirdiği yenilenme anı
+
+
+def hf_quota_wait_seconds(message: str) -> Optional[float]:
+    """ZeroGPU kota hatasındaki 'Try again in H:MM:SS' süresi (sn); başka hata ise None."""
+    import re
+
+    m = re.search(r"try again in\s+(\d+):(\d{1,2}):(\d{1,2})", str(message), re.IGNORECASE)
+    if not m:
+        return None
+    hh, mm, ss = (int(g) for g in m.groups())
+    return float(hh * 3600 + mm * 60 + ss)
+
+
+def hf_quota_note() -> str:
+    """Kota bitmişse arayüz için kısa açıklama, değilse boş metin."""
+    import time
+
+    left = _HF_QUOTA_RESET_AT - time.time()
+    if left <= 0:
+        return ""
+    return (f"Hugging Face ücretsiz ZeroGPU günlük kotası doldu (~{int(left // 3600)} sa {int(left % 3600 // 60)} dk "
+            "sonra yenilenir; ücretsiz hesap günde ~3 görünüş çizer)")
 
 
 def render_with_idm_vton(
@@ -689,7 +801,7 @@ def render_with_idm_vton(
     """
     import time
 
-    global _HF_SPACE_COOLDOWN_UNTIL
+    global _HF_SPACE_COOLDOWN_UNTIL, _HF_QUOTA_RESET_AT
     is_custom_colab = bool(colab_url and colab_url.strip() != "")
     if not is_custom_colab and time.time() < _HF_SPACE_COOLDOWN_UNTIL:
         print("[API] Hugging Face ZeroGPU kotası/zaman aşımı nedeniyle aktif bekleme süresi (cooldown) içinde, hızlı motora geçiliyor.")
@@ -744,12 +856,21 @@ def render_with_idm_vton(
             client = Client(target_space, ssl_verify=False, token=hf_token)
 
         studio_garment_path = prepare_studio_garment_image(garment_img_path, is_side_profile=is_side_profile)
+        color_name, has_print = "", None
+        g_img = cv2.imread(garment_img_path, cv2.IMREAD_UNCHANGED)
+        if g_img is not None:
+            g_bgr, g_fab = _garment_pixels(g_img)
+            color_name = garment_color_name(garment_base_lab(g_bgr, g_fab))
+            has_print = garment_has_print(g_bgr, g_fab)
         garment_desc = build_category_diffusion_prompt(
             garment_type=garment_type,
             fit_type=fit_type,
             is_side_profile=is_side_profile,
             is_back_view=is_back_view,
+            color_name=color_name,
+            has_print=has_print,
         )
+        print(f"[API] Kıyafet açıklaması: {garment_desc}")
 
         diffusion_person = (
             init_person_img_path
@@ -818,13 +939,16 @@ def render_with_idm_vton(
 
     except Exception as e:
         if not is_custom_colab:
-            _HF_SPACE_COOLDOWN_UNTIL = time.time() + 180.0
+            wait = hf_quota_wait_seconds(str(e))
+            if wait is not None:  # günlük kota bitti: yenilenene kadar HF'yi hiç deneme (her açıda ~1 dk kaybı)
+                _HF_QUOTA_RESET_AT = time.time() + wait
+            _HF_SPACE_COOLDOWN_UNTIL = time.time() + (wait if wait is not None else 180.0)
         print(f"\n[ERROR] IDM-VTON API Hatası: {e}")
         return False
 
 
 # ---------------------------------------------------------------------------
-# CatVTON (alt giyim / elbise / üst giyim) — colab/catvton_server.ipynb sunucusu
+# CatVTON (alt giyim / elbise / üst giyim) — colab/kaggle_vton_server.ipynb sunucusu
 # ---------------------------------------------------------------------------
 CATVTON_API_NAME = "/catvton_tryon"
 CATVTON_STEPS = 50       # CatVTON demo varsayılanı
@@ -833,8 +957,37 @@ CATVTON_SEED = 42
 _SERVER_KIND_CACHE: Dict[str, bool] = {}
 
 
+_NET_MARKERS = ("getaddrinfo", "11001", "timed out", "timeout", "connecterror", "connection", "handshake",
+                "temporarily", "name resolution", "remoteprotocol", "readerror", "502", "503", "504")
+
+
+def _is_transient_net_error(e: BaseException) -> bool:
+    import socket
+
+    if isinstance(e, (socket.gaierror, TimeoutError, ConnectionError)):
+        return True
+    text = f"{type(e).__name__} {e}".lower()
+    return any(m in text for m in _NET_MARKERS)
+
+
+def with_net_retry(fn, what: str = "sunucu", tries: int = 7, base_wait_s: float = 3.0, max_wait_s: float = 60.0):
+    """Geçici ağ hatalarında (bu bilgisayarda DNS ara ara çözemiyor, ev interneti anlık kopuyor) fn'i katlanarak artan
+    beklemeyle yeniden dener (3, 6, 12, 24, 48, 60 sn ≈ 2,5 dk): kısa kopmada HD görünüm yerel motora düşmesin.
+    Ağ dışı hatalar hemen yükseltilir."""
+    for attempt in range(tries):
+        try:
+            return fn()
+        except Exception as e:
+            if attempt == tries - 1 or not _is_transient_net_error(e):
+                raise
+            wait = min(base_wait_s * (2 ** attempt), max_wait_s)
+            print(f"[Ağ] {what}: geçici bağlantı hatası ({e}); {wait:.0f} sn sonra yeniden ({attempt + 2}/{tries})")
+            time.sleep(wait)
+
+
 def is_catvton_server(url: str) -> bool:
-    """URL'deki Gradio sunucusu CatVTON uç noktasını (`/catvton_tryon`) sunuyor mu? (önbellekli)"""
+    """URL'deki Gradio sunucusu CatVTON uç noktasını (`/catvton_tryon`) sunuyor mu? (önbellekli; bağlanılamazsa
+    sonuç önbelleğe yazılmaz)"""
     url = (url or "").strip()
     if not url:
         return False
@@ -842,12 +995,20 @@ def is_catvton_server(url: str) -> bool:
         try:
             from gradio_client import Client
 
-            api = Client(url, verbose=False).view_api(print_info=False, return_format="dict")
+            api = with_net_retry(lambda: Client(url, verbose=False).view_api(print_info=False, return_format="dict"),
+                                 what="sunucu türü")
             _SERVER_KIND_CACHE[url] = CATVTON_API_NAME in (api or {}).get("named_endpoints", {})
         except Exception as e:  # bağlanamayan sunucu IDM yoluna bırakılır (orada da hata yönetimi var)
             print(f"[CatVTON] Sunucu türü belirlenemedi ({e})")
             return False
     return _SERVER_KIND_CACHE[url]
+
+
+SHIRT_EDGE_FRAC = 0.04     # gömlek parçası kıyafetin üst kenarından bu kadar (boy oranı) içeride başlamalı
+SHIRT_CUT_ROW = 0.25       # satırın bu oranından fazlası gömlekse satır kesilir (doldurulmaz)
+SHIRT_CUT_MAX = 0.08       # kesim en çok kıyafet boyunun bu oranı kadar
+LEG_GAP_MIN_Y = 0.30       # kıyafet boyuna oran: bunun altındaki büyük kapalı boşluk bacak arasıdır
+LEG_GAP_MIN_AREA = 0.004   # kumaş alanına oran
 
 
 def fill_garment_holes(garment_img_path: str) -> str:
@@ -867,11 +1028,49 @@ def fill_garment_holes(garment_img_path: str) -> str:
     fabric = img[:, :, 3] > 127
     if not np.any(fabric):
         return garment_img_path
+    # bel üstünde kumaştan çok parlak parça (koyu kotun üstünde açık renk gömlek eteği): kıyafet değil; saydam
+    # bırakılırsa beyaz zeminde soluk bel bandı çiziliyordu → delik sayılıp kot dokusuyla doldurulur
+    shirt = np.zeros_like(fabric)
+    shirt_cut = False
+    lum0 = img[:, :, :3].astype(np.float32).mean(axis=2)
+    fab_lum0 = float(np.median(lum0[fabric]))
+    if fab_lum0 < 150.0:
+        top = np.zeros_like(fabric)
+        top[: int(h * 0.18)] = True
+        shirt = fabric & top & (lum0 > fab_lum0 + 80.0)
+        if shirt.any():
+            shirt = cv2.dilate(shirt.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool) & top & fabric
+            # yalnız üst kenara bağlı parlak parça gömlektir (yıkamalı kotun açık bölgeleri üst kenara değmez)
+            f_rows = np.flatnonzero(fabric.any(axis=1))
+            edge_y = int(f_rows[0] + SHIRT_EDGE_FRAC * (f_rows[-1] - f_rows[0] + 1))
+            n_s, cc_s, _, _ = cv2.connectedComponentsWithStats(shirt.astype(np.uint8), connectivity=8)
+            touching = np.unique(cc_s[:edge_y][shirt[:edge_y]])
+            shirt = np.isin(cc_s, touching[touching > 0])
+            # gömlek bel bandının büyük kısmını kapatıyorsa dolgu bulanık gri/koyu kemer bırakıyordu: o satırlar
+            # kesilir (silüeti maske belirler, model kemeri temiz kottan tamamlar)
+            row_w = np.maximum(fabric.sum(axis=1), 1)
+            wide = np.flatnonzero(shirt.sum(axis=1) > SHIRT_CUT_ROW * row_w)
+            if wide.size:
+                # en çok kıyafet boyunun %8'i (gömlek eteği); cepteki eller/yıkama açıklığı yoke'u kestirmesin
+                cut = int(min(wide.max() + 3, f_rows[0] + SHIRT_CUT_MAX * (f_rows[-1] - f_rows[0] + 1)))
+                img = img.copy()
+                img[:cut, :, 3] = 0
+                fabric = img[:, :, 3] > 127
+                shirt[:cut] = False
+                shirt_cut = True
+                print(f"[Kıyafet] Bel bandını kapatan açık renkli parça kesildi (üst {cut} satır).")
     # (1) kapalı delikler: dışarıdan erişilemeyen boş pikseller
     inv = (~fabric).astype(np.uint8)
     ff = np.pad(inv, 1, constant_values=1)
     cv2.floodFill(ff, None, (0, 0), 2)
-    holes = ff[1:-1, 1:-1] == 1
+    holes = (ff[1:-1, 1:-1] == 1)
+    # iki bacak dizde birbirine değince bacak arası dışarıdan kapalı kalıyor: kemer deliği değil gerçek boşluk.
+    # Üst %30'un altındaki büyük kapalı boşluklar doldurulmaz (model bacakları birleşik çiziyordu).
+    n_cc, cc, st, cen = cv2.connectedComponentsWithStats(holes.astype(np.uint8), connectivity=8)
+    for i in range(1, n_cc):
+        if cen[i][1] > LEG_GAP_MIN_Y * h and st[i, cv2.CC_STAT_AREA] > LEG_GAP_MIN_AREA * fabric.sum():
+            holes[cc == i] = False
+    holes |= shirt
     # (2) üst bant: bel çizgisinin altında, satırda iki yanı kumaş olan boşluk
     band = int(h * 0.18)
     cols_ok = fabric.sum(axis=0) > 10
@@ -897,16 +1096,43 @@ def fill_garment_holes(garment_img_path: str) -> str:
                 break
             holes |= top_holes
             solid = fabric | holes
-    if not np.any(holes):
+    if not np.any(holes) and not shirt_cut:
         return garment_img_path
-    bgr = img[:, :, :3].copy()
-    bgr[~fabric | holes] = np.median(bgr[fabric & ~holes], axis=0).astype(np.uint8)  # dış zemin kumaşa sızmasın
-    filled = cv2.inpaint(bgr, (holes.astype(np.uint8) * 255), 9, cv2.INPAINT_TELEA)
+    from .nodes.segmentation import fill_from_source
+
+    # kumaş dokusuyla doldurma (TELEA bel bandında bulanık gri leke bırakıyordu → sonuçta soluk kemer)
     keep = fabric & ~holes
+    filled = fill_from_source(img[:, :, :3], holes, keep)
     out = np.dstack([np.where(keep[..., None], img[:, :, :3], filled), np.where(fabric | holes, 255, 0).astype(np.uint8)])
     path = os.path.splitext(garment_img_path)[0] + "_filled.png"
     cv2.imwrite(path, out)
     return path
+
+
+CROP_MARGIN = 0.18      # maske kutusuna her yönden eklenen pay (kutu boyuna oran)
+CROP_HEAD = 0.45        # üstte baş/omuz bağlamı (CatVTON'un eğitim karelerine benzesin)
+
+
+def catvton_crop_box(mask: np.ndarray):
+    """Maskenin çevresinden 3:4 kırpma kutusu (x0, y0, x1, y1). Kıyafet 768×1024 karede büyük yer kaplar →
+    baskı/doku daha net. Görüntü sınırını aşarsa kutu kaydırılır; sığmazsa tüm görüntü."""
+    h, w = mask.shape[:2]
+    ys, xs = np.nonzero(mask > 127)
+    if ys.size == 0:
+        return 0, 0, w, h
+    bx0, bx1, by0, by1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+    bh = by1 - by0
+    y0 = by0 - CROP_HEAD * bh
+    y1 = by1 + CROP_MARGIN * bh
+    cx = 0.5 * (bx0 + bx1)
+    ch = y1 - y0
+    cw = max(ch * 0.75, (bx1 - bx0) * (1 + 2 * CROP_MARGIN))
+    ch = cw / 0.75
+    if cw >= w or ch >= h:
+        return 0, 0, w, h
+    x0 = int(round(np.clip(cx - cw / 2, 0, w - cw)))
+    y0 = int(round(np.clip(y0, 0, h - ch)))
+    return x0, y0, x0 + int(round(cw)), y0 + int(round(ch))
 
 
 def render_with_catvton(
@@ -916,6 +1142,8 @@ def render_with_catvton(
     output_path: str,
     server_url: str,
     fill_holes: bool = False,
+    crop: bool = False,
+    seed: int = None,
 ) -> bool:
     """CatVTON ile maske içini yeniden çizer; çıktı kişi fotoğrafının boyutunda `output_path`'e yazılır.
 
@@ -932,6 +1160,13 @@ def render_with_catvton(
     if person is None or mask is None:
         print("[CatVTON] Kişi ya da maske görseli okunamadı.")
         return False
+    full_person = person
+    if mask.shape[:2] != person.shape[:2]:
+        mask = cv2.resize(mask, (person.shape[1], person.shape[0]), interpolation=cv2.INTER_NEAREST)
+    # maskenin çevresi kırpılır: kıyafet 768×1024 karede büyük yer kaplar (baskı/doku netleşir)
+    # (yalnız üst giyimde: alt giyimde kırpma bel bandını/cepleri bozdu)
+    cx0, cy0, cx1, cy1 = catvton_crop_box(mask) if crop else (0, 0, person.shape[1], person.shape[0])
+    person, mask = person[cy0:cy1, cx0:cx1], mask[cy0:cy1, cx0:cx1]
     h, w = person.shape[:2]
     p_768, box = letterbox_to_idm(person)
     m_768, _ = letterbox_to_idm(np.where(mask > 127, 255, 0).astype(np.uint8), is_mask=True)
@@ -944,19 +1179,20 @@ def render_with_catvton(
 
     try:
         print(f"[CatVTON] Render servisine bağlanılıyor: {server_url}")
-        client = Client(server_url.strip(), verbose=False)
-        result = client.predict(
+        result = with_net_retry(lambda: Client(server_url.strip(), verbose=False).predict(
             handle_file(p_path), handle_file(cloth_path), handle_file(m_path),
-            CATVTON_STEPS, CATVTON_GUIDANCE, CATVTON_SEED,
+            CATVTON_STEPS, CATVTON_GUIDANCE, CATVTON_SEED if seed is None else int(seed),
             api_name=CATVTON_API_NAME,
-        )
+        ), what="CatVTON render")
         res_path = result[0] if isinstance(result, (list, tuple)) else result
         res = cv2.imread(res_path)
         if res is None:
             print("[CatVTON] Sunucu çıktısı okunamadı.")
             return False
         res = cv2.resize(unletterbox_from_idm(res, box), (w, h), interpolation=cv2.INTER_LANCZOS4)
-        cv2.imwrite(output_path, res, [int(cv2.IMWRITE_JPEG_QUALITY), 97])
+        full = full_person.copy()
+        full[cy0:cy1, cx0:cx1] = res
+        cv2.imwrite(output_path, full, [int(cv2.IMWRITE_JPEG_QUALITY), 97])
         print(f"[SUCCESS] CatVTON render tamamlandı -> {output_path}")
         return True
     except Exception as e:
