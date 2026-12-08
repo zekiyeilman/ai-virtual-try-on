@@ -54,3 +54,6 @@ generate_tubitak_docx.py
 
 # Kazınan e-ticaret veri setleri (manken fotoğrafları + ölçüleri: kişisel veri / telif)
 dataset/defacto/
+
+# Kabin360 web uygulaması: npm bağımlılıkları (dist/ zaten yukarıda yok sayılıyor)
+web/frontend/node_modules/
